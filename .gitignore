@@ -13,3 +13,6 @@ __pycache__/
 benchmarks/
 # personal parked notes
 TODO-discord-token-browser-capture.md
+# PyInstaller output (build/dist are regenerated; the exe goes to GitHub Releases)
+build/
+dist/

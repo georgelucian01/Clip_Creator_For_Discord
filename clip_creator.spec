@@ -30,6 +30,8 @@ a = Analysis(
         'pytest', 'tkinter', 'customtkinter', 'pygame',
         'openai', 'anthropic', 'langchain', 'langchain_core',
         'discord', 'aiohttp', 'sqlalchemy', 'alembic',
+        # optional browser-token helper; its driver adds ~40 MB and it is unverified
+        'playwright',
     ],
     noarchive=False,
 )
