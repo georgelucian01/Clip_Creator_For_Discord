@@ -16,3 +16,5 @@ TODO-discord-token-browser-capture.md
 # PyInstaller output (build/dist are regenerated; the exe goes to GitHub Releases)
 build/
 dist/
+# local Python virtual environment (created by start.bat)
+.venv/

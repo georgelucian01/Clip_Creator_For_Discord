@@ -24,7 +24,8 @@ Built as a Flask app; ships as a single `ClipCreator.exe` for Windows.
   or CPU; the startup capability probe picks the family your machine actually
   supports, and the pipeline falls back to the CPU equivalent for flaky encoders
 - **HDR → SDR tone mapping** and EBU R128 loudness normalization
-- **Discord upload** — webhook (recommended) *or* user-token / Bot / Bearer
+- **Discord upload** — webhook (recommended) *or* user-token / Bot / Bearer,
+  with an optional browser helper that captures your token (source only)
 - **Background jobs** with progress polling, cancellation and restart recovery
 
 ## Quick start (.exe)
@@ -57,12 +58,19 @@ first run.
 ```cmd
 git clone https://github.com/georgelucian01/Clip_Creator_For_Discord.git
 cd Clip_Creator_For_Discord
-python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
-.venv\Scripts\python app.py
+.\start.bat
 ```
 
-Open http://127.0.0.1:5000.
+`start.bat` creates a `.venv` folder next to the project on first run and
+installs `requirements.txt` into it. It then starts the server and opens
+http://127.0.0.1:5000 once the server is ready. Later runs skip the install
+unless `requirements.txt` changed. Close the window to stop the server.
+
+The system Python 3 is used only to create `.venv`. If Python is missing,
+`start.bat` says where to get it.
+
+Optional: `.venv\Scripts\pip install playwright` enables the **Get token via
+browser** helper (see [Configure Discord](#configure-discord)).
 
 You still need an FFmpeg build in `ffmpeg/bin/` (or set the path in
 **Settings → FFmpeg path**).
@@ -74,7 +82,8 @@ You still need an FFmpeg build in `ffmpeg/bin/` (or set the path in
 .venv\Scripts\pyinstaller clip_creator.spec --clean --noconfirm
 ```
 
-Output: `dist/ClipCreator.exe` (~16 MB, console attached).
+Output: `dist/ClipCreator.exe` (~15 MB, console attached). The spec excludes
+Playwright, so the browser-token helper is not in the exe.
 
 The spec file bundles `templates/` and `static/` but **not** FFmpeg —
 ship that as a sibling folder.
@@ -113,6 +122,11 @@ Pick "User token / Bot / Bearer" in the dropdown and paste your token.
 > a Discord ToS violation ("self-bot"), even for personal use. Use a
 > webhook unless you specifically need a real user identity on the message.
 
+**Get token via browser** (Settings) opens Chrome, Edge or Brave, waits while
+you log in to Discord, and copies the token it sends. It needs Playwright, so it
+only works when running from source. Zen Browser is not supported. The token is
+saved to `config.json` only when you click Save; that file is git-ignored.
+
 The Discord channel ID is the last number in
 `https://discord.com/channels/<server>/<channel>`.
 
@@ -127,7 +141,7 @@ detail. A few of the most-used keys:
 | `hardware` | `auto` | `auto` / `cpu` / `amd` / `nvidia` / `intel` — `auto` picks the best validated family |
 | `codec` | `av1` | `auto` / `h264` / `hevc` / `av1`. Auto prefers available hardware codecs in the order AV1, HEVC, H.264. |
 | `container` | `mp4` | `mp4` / `mkv` / `webm` |
-| `targetSizeMb` | `20` | Hard cap in decimal MB. `0` = quality mode (CRF/CQ). Choose `custom` to use this value. |
+| `targetSizeMb` | `20` | Size cap in decimal MB, used when `discordTier` is `custom`. `0` = quality mode (CRF/CQ). |
 | `discordTier` | `free` | Size preset. `custom` uses the target size, `free` caps at 20 MB, `basic` at 50 MB, and `nitro` at 500 MB. |
 | `vibrance` | `1.0` | 1.0 = neutral, 1.2 = +20% saturation |
 | `stretch` | `false` | Automatically stretch sources wider or narrower than 16:9. The editor offers per-clip overrides. |
@@ -160,10 +174,12 @@ static/app.js         — front-end logic
 static/styles.css     — dark / light theme
 static/docs.md        — in-app help content (the ? modal)
 settings-descriptions.md — long-form settings reference
-CHANGES.md            — changelog
+Benchmark Report.md   — full AV1 benchmark tables (quality, size error, speed)
+Benchmark Results Summary.md — why the AV1 presets are set the way they are
+start.bat             — creates .venv, installs requirements, runs launcher.py (server + browser)
 tests/                — pytest suite (dev-only)
 config.example.json   — copy to config.json and edit
-requirements.txt      — Flask + requests (pytest noted as dev-only)
+requirements.txt      — Flask, requests, Werkzeug (pytest and playwright are optional)
 ```
 
 `encoder_cache.json` and `jobs_state.json` are generated sidecar files — safe to
