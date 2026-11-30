@@ -377,7 +377,8 @@ main {
   display: grid; grid-template-columns: 130px 1fr; gap: 10px;
   grid-template-areas: "video meta" "video actions";
 }
-.out-row video { grid-area: video; width: 130px; height: 76px; object-fit: cover; border-radius: 6px; background: black; }
+.out-thumb { grid-area: video; width: 130px; height: 76px; border-radius: 6px; background: black; overflow: hidden; cursor: pointer; }
+.out-thumb img, .out-thumb video { display: block; width: 100%; height: 100%; object-fit: cover; }
 .out-meta { grid-area: meta; min-width: 0; }
 .out-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .out-actions { grid-area: actions; display: flex; gap: 6px; flex-wrap: wrap; }
@@ -823,18 +824,18 @@ kbd {
 }
 .out-row.over-limit .out-size { color: var(--err); font-weight: 600; }
 .out-row.has-check {
-  grid-template-columns: 22px 130px 1fr;
-  grid-template-areas: "check video meta" "check video actions";
+  grid-template-columns: 22px 1fr;
+  grid-template-areas: "check video" "check meta" "check actions";
 }
-.out-row.has-check .out-check { grid-area: check; align-self: start; margin-top: 28px; }
-.out-row.has-check video { grid-area: video; }
+.out-row.has-check .out-check { grid-area: check; align-self: start; margin-top: 4px; }
+.out-row.has-check .out-thumb { width: 100%; height: auto; aspect-ratio: 16 / 9; }
+.out-row.has-check .out-thumb img, .out-row.has-check .out-thumb video { object-fit: contain; }
 
 /* responsive */
 @media (max-width: 640px) {
   .grid-2 { grid-template-columns: 1fr; }
   .drawer { width: 100vw; right: -100vw; }
   .out-row { grid-template-columns: 100px 1fr; }
-  .out-row video { width: 100px; height: 58px; }
   .special-banner { margin: 12px 12px 0; }
   .badge { display: none; }
   .job-row { grid-template-columns: 1fr; }

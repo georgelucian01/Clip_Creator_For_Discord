@@ -1425,15 +1425,17 @@
         list.innerHTML = `<div class="muted small">No clips yet.</div>`; return;
       }
       const limit = effectiveTargetMb(state.config || {}) * 1_000_000;
-      const preload = $("#output-drawer").classList.contains("show") ? "metadata" : "none";
       list.innerHTML = "";
       for (const it of items) {
         const over = limit > 0 && it.size > limit;
         const row = document.createElement("div");
         row.className = "out-row has-check" + (over ? " over-limit" : "");
+        // still thumbnail (lazy-loaded); the real video only loads on click
         row.innerHTML = `
           <input type="checkbox" class="out-check" value="${escapeHtml(it.filename)}">
-          <video preload="${preload}" src="/api/output/${encodeURIComponent(it.filename)}" controls></video>
+          <div class="out-thumb" title="Click to play">
+            <img loading="lazy" decoding="async" alt="" src="/api/output-thumb/${encodeURIComponent(it.filename)}">
+          </div>
           <div class="out-meta">
             <div class="out-name" title="${escapeHtml(it.filename)}">${escapeHtml(it.filename)}</div>
             <div class="muted small out-size">${fmtSize(it.size)}${over ? " (above current cap)" : ""}</div>
@@ -1444,6 +1446,11 @@
             <button type="button" class="btn ghost icon" data-del="${escapeHtml(it.filename)}" title="Delete"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
           </div>
         `;
+        row.querySelector(".out-thumb").onclick = (ev) => {
+          const box = ev.currentTarget;
+          box.onclick = null;
+          box.innerHTML = `<video controls autoplay preload="metadata" src="/api/output/${encodeURIComponent(it.filename)}"></video>`;
+        };
         list.appendChild(row);
       }
       list.querySelectorAll("[data-send]").forEach((b) => {

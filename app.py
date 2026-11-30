@@ -2341,6 +2341,21 @@ def api_upload_thumb(filename):
     return resp
 
 
+@app.get("/api/output-thumb/<path:filename>")
+def api_output_thumb(filename):
+    """Cached JPG frame for the Output drawer - a still image instead of a
+    <video> per row, so the list doesn't load/decode every clip at once."""
+    src = safe_inside(OUTPUT_DIR, filename)
+    if not src or not src.is_file():
+        return jsonify({"error": "output not found"}), 404
+    thumb = _thumbnail_for(src)
+    if not thumb or not thumb.exists():
+        return jsonify({"error": "thumbnail generation failed"}), 500
+    resp = send_file(thumb, mimetype="image/jpeg")
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
 @app.get("/api/capabilities")
 def api_capabilities():
     """Encoders this ffmpeg build supports - the UI grays out the rest."""

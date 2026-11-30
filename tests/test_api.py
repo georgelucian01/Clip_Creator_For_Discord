@@ -296,6 +296,17 @@ def test_outputs_list_and_delete(client, sample):
     assert not any(f["filename"] == name for f in listing2)
 
 
+def test_output_thumb_endpoint(client, sample):
+    up = upload(client, sample)
+    _, job = run_job(
+        client, [{"filename": up["filename"], "segments": [{"start": 0, "end": 6}],
+                  "opts": {"vibrance": 1.3}}], base_opts())
+    name = job["outputs"][0]
+    r = client.get(f"/api/output-thumb/{name}")
+    assert r.status_code == 200 and r.mimetype == "image/jpeg"
+    assert client.get("/api/output-thumb/does-not-exist.mp4").status_code == 404
+
+
 # ---------- filmstrip / thumbnail ----------
 def test_filmstrip_endpoint(client, sample):
     up = upload(client, sample)
