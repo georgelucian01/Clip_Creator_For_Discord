@@ -95,6 +95,86 @@ def test_config_save_ignores_unknown_keys(client, config_backup):
     assert "bogusKey" not in a.load_config()
 
 
+# ---------- custom presets ----------
+@pytest.fixture
+def custom_presets_backup():
+    """Snapshot custom_presets.json and restore it verbatim afterwards - the
+    tests must not disturb the user's saved presets."""
+    cf = a.CUSTOM_PRESETS_FILE
+    original = cf.read_bytes() if cf.exists() else None
+    yield
+    if original is not None:
+        cf.write_bytes(original)
+    elif cf.exists():
+        cf.unlink()
+
+
+def test_custom_presets_default_empty(client, custom_presets_backup):
+    body = client.get("/api/custom-presets").get_json()
+    assert isinstance(body.get("presets"), dict)
+
+
+def test_custom_presets_save_and_list(client, custom_presets_backup):
+    r = client.post("/api/custom-presets",
+                    json={"name": "Test Preset", "values": {"codec": "av1", "targetSizeMb": 15}})
+    assert r.status_code == 200
+    body = client.get("/api/custom-presets").get_json()
+    assert body["presets"]["Test Preset"]["codec"] == "av1"
+    assert body["presets"]["Test Preset"]["targetSizeMb"] == 15
+
+
+def test_custom_presets_overwrite_existing(client, custom_presets_backup):
+    client.post("/api/custom-presets", json={"name": "dup", "values": {"codec": "h264"}})
+    r = client.post("/api/custom-presets", json={"name": "dup", "values": {"codec": "hevc"}})
+    assert r.status_code == 200
+    body = client.get("/api/custom-presets").get_json()
+    assert body["presets"]["dup"]["codec"] == "hevc"
+
+
+def test_custom_presets_delete(client, custom_presets_backup):
+    client.post("/api/custom-presets", json={"name": "togo", "values": {"codec": "av1"}})
+    r = client.delete("/api/custom-presets/togo")
+    assert r.status_code == 200
+    body = client.get("/api/custom-presets").get_json()
+    assert "togo" not in body["presets"]
+
+
+def test_custom_presets_delete_missing_404(client, custom_presets_backup):
+    r = client.delete("/api/custom-presets/does-not-exist")
+    assert r.status_code == 404
+
+
+def test_custom_presets_rejects_bad_name(client, custom_presets_backup):
+    assert client.post("/api/custom-presets",
+                       json={"name": "", "values": {"codec": "av1"}}).status_code == 400
+    assert client.post("/api/custom-presets",
+                       json={"name": "x" * 61, "values": {"codec": "av1"}}).status_code == 400
+    assert client.post("/api/custom-presets",
+                       json={"name": "ok", "values": "nope"}).status_code == 400
+
+
+def test_custom_presets_drops_excluded_keys(client, custom_presets_backup):
+    r = client.post("/api/custom-presets",
+                    json={"name": "clean", "values": {
+                        "codec": "hevc", "hardware": "nvidia",
+                        "ffmpegPath": "/secret/path", "discordToken": "SECRET",
+                        "discordWebhook": "SECRET", "bogusKey": 1}})
+    assert r.status_code == 200
+    body = client.get("/api/custom-presets").get_json()
+    stored = body["presets"]["clean"]
+    assert stored["codec"] == "hevc"
+    for k in ("hardware", "ffmpegPath", "discordToken", "discordWebhook", "bogusKey"):
+        assert k not in stored
+
+
+def test_custom_presets_rejects_bad_value(client, custom_presets_backup):
+    r = client.post("/api/custom-presets",
+                    json={"name": "bad", "values": {"codec": "not-a-codec"}})
+    assert r.status_code == 400
+    body = client.get("/api/custom-presets").get_json()
+    assert "bad" not in body["presets"]
+
+
 # ---------- /api/process pre-flight rejections ----------
 def test_process_no_items(client):
     r = client.post("/api/process", json={"items": []})

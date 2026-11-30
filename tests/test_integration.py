@@ -161,8 +161,7 @@ def test_size_target_is_respected(client, sample):
         base_opts(targetSizeMb=target_mb, vibrance=1.05))
     assert code == 200 and job["status"] == "done"
     out = a.OUTPUT_DIR / job["outputs"][0]
-    # generous ceiling - VBR overshoots, but it must be in the right ballpark
-    assert out.stat().st_size < target_mb * a.MB * 1.6
+    assert out.stat().st_size <= target_mb * a.MB
 
 
 def test_crf_quality_mode(client, sample):
@@ -270,8 +269,38 @@ def test_stretch_crops_letterbox(client, sample_letterbox):
     out = job["outputs"][0]
     assert decodes_clean(out)
     vs = video_stream(out)
-    # stretched output is 16:9-ish, much wider than the 4:3 source frame
-    assert vs["width"] / vs["height"] > 1.6
+    assert vs["display_aspect_ratio"] == "16:9"
+    assert "cropped black bars" in _summary(job)
+
+
+def test_stretch_converts_ultrawide_without_black_bars(client, sample_ultrawide):
+    up = upload(client, sample_ultrawide)
+    assert up["info"]["suggest_stretch"]
+    code, job = run_job(client, [{"filename": up["filename"], "start": 0, "end": 2}],
+                        base_opts(stretch=True))
+    assert code == 200 and job["outputs"], job
+    vs = video_stream(job["outputs"][0])
+    assert (vs["width"], vs["height"]) == (640, 360)
+    assert vs["sample_aspect_ratio"] == "1:1"
+    assert "cropped black bars" not in _summary(job)
+
+
+@pytest.mark.parametrize("speed", ["quality", "balanced"])
+@pytest.mark.skipif("av1_nvenc" not in USABLE_HW, reason="AV1 NVENC unavailable")
+def test_10mb_profiles_keep_av1_on_nvenc(client, sample, speed):
+    up = upload(client, sample)
+    code, job = run_job(
+        client, [{"filename": up["filename"], "start": 0, "end": 6}],
+        base_opts(codec="auto", hardware="nvidia", encoderQualityMode="hardware_always",
+                  targetSizeMb=10, encodeSpeed=speed, stretch=True, tenBit=True))
+    assert code == 200 and job["outputs"], job
+    assert "encoded with av1_nvenc" in _summary(job)
+    assert ("nvenc fullres multipass" if speed == "quality"
+            else "nvenc qres multipass") in _summary(job)
+    out = job["outputs"][0]
+    assert (a.OUTPUT_DIR / out).stat().st_size <= 10_000_000
+    assert video_stream(out)["pix_fmt"] == "yuv420p10le"
+    assert video_stream(out)["display_aspect_ratio"] == "16:9"
 
 
 # ---------- speed presets / hwaccel ----------

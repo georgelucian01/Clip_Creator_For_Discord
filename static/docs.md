@@ -37,6 +37,7 @@ While a clip is focused in the editor:
 - **Space** — play / pause.
 - **Left / Right** — step one frame. **Shift+Left / Shift+Right** — step one second.
 - **I / O** — set the in / out point of the active segment to the playhead.
+- **+** — split at the playhead or add a segment in a gap.
 - **Ctrl+Enter** — DONE (finish the clip).
 - **Esc** — close a modal or drawer.
 
@@ -51,8 +52,9 @@ The DONE button has two modes:
 - **Process** — queue the clip for encoding.
 - **Process & send** — queue it, then upload the finished file to Discord.
 
-The default mode comes from the **DONE button default** setting; a toggle next
-to the button overrides it for the current clip. Background jobs appear in the
+The default action comes from **DONE button default** in Settings. The editor
+also lets you choose a **20 MB** preset (Smart, Best Quality or Fast) for one clip.
+Background jobs appear in the
 **Processing** panel with a live stage and progress bar; finished clips land in
 the **Output** drawer. Several clips encode at once, up to the concurrent-jobs
 cap.
@@ -67,8 +69,9 @@ pipeline always picks the cheapest mode that still satisfies your settings.
 ### Passthrough
 
 No cut, no filters, no codec or container change, and the file already fits the
-size target. The file is copied byte-for-byte. Completes in well under a second
-with zero quality loss.
+size target. The file is copied byte-for-byte with zero quality loss. If loudness
+normalization or a volume boost is on, the video is still copied untouched and
+only the audio is re-encoded.
 
 ### Stream-Copy Cut
 
@@ -85,13 +88,13 @@ size target that the copy paths can't meet, or frame-accurate cutting. This is a
 real re-encode and the only mode where resolution, encoder, audio and HDR
 handling are actively tuned.
 
-**Why auto-resolution matters.** Encoding 1440p at a low bitrate produces blocky
-output that looks worse than a clean lower-resolution encode. When output height
-is `auto`, the pipeline maps the available video bitrate to the highest height
-that still encodes cleanly.
+**Output resolution.** The presets keep the source resolution: downscaled game
+footage looks soft on a screen of the original size. If you choose `Auto`, the
+height only steps down when the bitrate is very tight (below roughly
+0.75 Mbps of video).
 
 **Why frame rate matters.** At a very tight budget, 60 fps spreads bits too
-thin. Dropping to 48 or 30 fps gives every remaining frame more bits and looks
+thin. Dropping to 30 fps gives every remaining frame more bits and looks
 visibly smoother. The **Frame rate** setting controls this: `Auto` drops a
 high-fps source toward 30 when the budget is tight; `Don't change` keeps the
 source rate; or pick a fixed target (60 / 48 / 30 / custom). The output is
@@ -104,17 +107,16 @@ never below 30 fps and never upscaled above the source rate. fps is applied
 
 ### Hardware
 
-Selects the encoder family. Hardware encoders — `AMD AMF`, `NVIDIA NVENC`,
-`Intel QSV` — are fast and barely touch the CPU. CPU encoders —
-`libx264` / `libx265` / `libsvtav1` — are slower but noticeably better at low
-bitrates because they can spend more time searching for efficient compression.
+Selects the encoder family. `Auto-detect` (the default) picks NVENC / AMF / QSV
+based on what the startup capability probe validated as usable on this machine
+— `nvenc` for NVIDIA, `amf` for AMD, `qsv` for Intel. Hardware encoders are
+fast and barely touch the CPU; CPU encoders (`libx264` / `libx265` /
+`libsvtav1`) are slower but better at the same bitrate because they can
+spend more time searching for efficient compression.
 
-Leaving this on your GPU brand is usually correct: the encoder quality mode can
-auto-swap to CPU when the bitrate gets too tight for hardware to look good.
-
-If you pick a brand your machine doesn't have, the capability probe detects it
-at startup, grays the option out, and the pipeline falls back to the CPU
-equivalent automatically (`hevc_amf` becomes `libx265`, and so on).
+If you pick a GPU brand your machine doesn't have, the capability probe detects
+it at startup and the pipeline falls back to the CPU equivalent automatically
+(`hevc_amf` becomes `libx265`, and so on). 
 
 ### Codec
 
@@ -136,10 +138,12 @@ finishes.
 
 ### Target size (MB)
 
-When set, the tool computes the bitrate needed to fit the clip into this size.
-`0` disables size targeting and uses constant-quality (CRF/CQP) encoding —
-consistent quality, unpredictable file size. The Discord upload tier overrides
-this value when active.
+The size cap uses decimal megabytes (10 MB is 10,000,000 bytes). The app checks
+the actual file size and re-encodes from the input if it is over. On NVIDIA AV1,
+clips up to a minute are capped so they encode once; longer clips aim to use the
+whole budget and may take a second pass.
+Set the export size preset to **Use target size** to enter your own cap.
+A target of `0` uses constant-quality (CRF/CQP) encoding.
 
 In CRF mode a maxrate ceiling is still applied so a complex 60-second clip can't
 balloon to 100 MB+. The ceiling scales with resolution and the
@@ -155,18 +159,21 @@ percent. This affects encoding speed, not the target file size.
 
 ### Presets
 
-The Settings panel has three one-click presets that fill the form for you:
+All built-in presets use **AV1**. The 20 MB ones export 10-bit MP4 with AAC,
+loudness normalization, frame-accurate cuts and stretch to 16:9.
 
-- **Discord** — the field-tested config for Discord clips: AV1 10-bit + Opus in
-  a WebM container, two-pass, source resolution, medium low-bitrate denoise,
-  auto frame rate, stretch-to-16:9, sized for the free tier with auto-retry on a
-  size rejection. The best all-round choice for sharing clips.
-- **Max quality** — CPU AV1, two-pass, 10-bit, source resolution and frame
-  rate. Slowest, for archival or when quality is everything.
-- **Fast** — hardware HEVC, single-pass, fast preset. Quickest turnaround.
+- **20 MB Smart** (recommended) - GPU AV1 at its best quality settings.
+- **20 MB Best Quality** - CPU (SVT-AV1 preset 4). The most quality per
+  megabyte, and the slowest: expect a few times the clip's length.
+- **20 MB Fast** - GPU AV1 with faster settings.
+- **Max quality** - GPU AV1, source resolution and frame rate, 192 kbps audio.
+  Keeps whatever size target is set.
 
-Presets only fill the form — review the values and click Save to apply them.
-Your hardware brand, ffmpeg path and Discord credentials are never touched.
+GPU presets fall back to the CPU if there is no AV1 encoder on the GPU.
+
+They keep the source resolution and adjust frame rate and audio bitrate to fit
+the amount of footage you keep. The 20 MB presets also appear in the editor for per-clip use.
+Click Save to apply a preset from Settings.
 
 ---
 
@@ -196,9 +203,8 @@ and ear-splitting. It's a light filter with no meaningful speed cost.
 ### Audio bitrate
 
 `Auto` scales the audio bitrate with the total budget — 192 kbps for loose
-targets down to 64 kbps for very tight ones — so audio doesn't steal bits the
-video needs far more. On a 10 MB / 60-second Discord clip, fixed 128 kbps audio
-would eat about 13% of the whole budget.
+targets down to 48 kbps for tight ones. With no audio track, the video gets
+the entire media bitrate budget.
 
 ### Why Opus beats AAC at low bitrates
 
@@ -210,7 +216,8 @@ automatically for WebM or whenever the audio budget drops below 96 kbps.
 
 ### Volume boost
 
-A manual loudness boost applied on top of normalization. The presets add
+A manual loudness boost applied on top of normalization. Positive boosts are
+peak-limited so they do not clip. The presets add
 +3 dB (Low), +6 dB (Medium) or +10 dB (High); Custom takes an exact decibel
 value. The boost is applied *after* loudness normalization, so it can push a
 clip above the -16 LUFS normalization target instead of being flattened back to
@@ -223,16 +230,16 @@ values attenuate instead of boosting.
 
 ### Encoder quality mode
 
-`Auto` swaps to CPU encoding when the target bitrate is too low for hardware to
-look clean — typically below ~2 Mbps for HEVC or ~1.5 Mbps for AV1.
-`Hardware always` never swaps (faster, rougher tight clips). `Software always`
-always uses the CPU encoder (best quality, slowest).
+`GPU` (the default) encodes on the graphics card and uses the CPU only when
+there is no GPU encoder or it fails. `CPU` always encodes in software: several
+times slower, somewhat better quality at the same size.
 
-### Two-pass encoding
+### Two-pass / hardware analysis
 
-The first pass builds a complexity map of the clip; the second spends bits where
-they're needed. Hits the target within 1-2% and looks visibly better. Costs
-about 1.5-1.8x the encode time. Recommended whenever a size target is set.
+CPU encoders can analyze the whole clip before the final encode. NVENC can
+analyze each frame in two passes. AMF pre-analysis and QSV extended bitrate
+control are enabled where supported. Analysis helps allocate bits across
+frames and adds encoding time.
 
 ### 10-bit output
 
@@ -255,11 +262,10 @@ When on, every cut is re-encoded for exact-frame precision at the cost of speed.
 
 ## Discord
 
-### Upload tier
+### Export size preset
 
-Sets the target size from your Discord plan: Free (10 MB), Basic (50 MB),
-Nitro (500 MB). This **overrides** the manual target size field so you never
-build a clip Discord will reject.
+Choose a fixed export cap of 20, 50 or 500 MB, or choose **Use target size**
+to use the value in Encoder settings.
 
 ### Auto-retry on size reject
 
@@ -280,11 +286,11 @@ violate Discord's Terms of Service, even for personal use.
 
 ### Auto-stretch detection
 
-When you add a clip, the app checks its aspect ratio. A non-16:9 source — for
-example 4:3 stretched-resolution gameplay — gets **Stretch to 16:9** enabled by
-default; a 16:9 source gets it left off. This is only a starting default: the
-per-clip stretch control still overrides it. Black-bar detection itself runs
-only when stretch is actually enabled for a clip, so plain uploads stay fast.
+When auto stretch is enabled, the editor applies it to footage wider or
+narrower than 16:9, including 21:9 and 4:3. Use the per-clip control to force it
+on or off. The export detects and trims black bars, then resizes to an exact
+16:9 frame with square pixels. The preview shows the stretch immediately.
+Black-bar detection runs during export.
 
 ### Auto-cleanup of old files
 
@@ -301,17 +307,13 @@ without bound between sessions.
   second test decode. You probably clipped a recording while OBS or ShadowPlay
   was still writing it. Stop the recording first, then clip.
 - **"cannot fit Ns into N MB at acceptable quality"** — the duration is too long
-  for the size target. Shorten the clip, raise the target, or pick a lower
-  output height.
+  for the size target. Shorten the clip or raise the cap.
 - **An encoder shows "(not detected)"** — your ffmpeg build or GPU doesn't
   provide it. The pipeline falls back to the CPU equivalent automatically.
 - **A clip came out as garbage / glitchy blocks** — a hardware encoder produced
   a corrupt stream (some GPUs list an encoder they can't actually do, e.g.
-  `av1_amf` on pre-RDNA3 AMD cards). The app decode-verifies every
-  hardware-encoded clip, disables the bad encoder, and re-encodes once on the
-  CPU — so this self-corrects after the first affected clip. The same fallback
-  also kicks in if a hardware encoder fails the encode outright.
-- **stretchTo169 warns about no black bars** — the footage is already 16:9.
-  Stretching it would distort the image, so leave the option off for that clip.
+  `av1_amf` on pre-RDNA3 AMD cards). The app decode-verifies hardware output.
+  If the attempt fails, it can retry with software decoding, compatible GPU
+  settings or CPU encoding.
 - **A job survived an app restart** — pending jobs are mirrored to disk and
   re-queued automatically when the app starts again.

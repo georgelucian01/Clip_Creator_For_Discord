@@ -7,14 +7,14 @@ For each setting: a short **tooltip** (one line, suitable for hover text) and a 
 ## Encoder
 
 ### Hardware
-**Tooltip:** Which encoder family to use. Match this to your GPU; CPU works on any machine but is slower.
+**Tooltip:** Which encoder family to use. Auto-detect (the default) picks NVENC/AMF/QSV based on what this machine validated as usable.
 
-**Description:** Selects the underlying encoder. Hardware options (AMD AMF, NVIDIA NVENC, Intel QSV) are fast and barely touch your CPU, ideal for normal recording-quality clips. CPU encoding (libx264/libx265/libsvtav1) is slower but produces noticeably better quality at low bitrates. The "Encoder quality mode" setting below can automatically switch to CPU when the bitrate is too tight for hardware to look good, so leaving this on your GPU brand is usually correct.
+**Description:** Selects the underlying encoder. Auto-detect picks the hardware family your machine actually supports (NVENC for NVIDIA, AMF for AMD, QSV for Intel). Hardware options are fast and barely touch your CPU, ideal for normal recording-quality clips; CPU encoding (libx264/libx265/libsvtav1) is slower but produces noticeably better quality at low bitrates. The "Encoder quality mode" setting below can automatically switch to CPU when the bitrate is too tight for hardware to look good.
 
 ### Codec
 **Tooltip:** Video compression format. AV1 = best quality per MB. HEVC = good balance. H.264 = most compatible.
 
-**Description:** AV1 offers the best quality-per-megabyte (~30% better than HEVC, ~50% better than H.264) and is ideal for tight size targets like Discord clips. HEVC is a solid middle ground with broad hardware support. H.264 is the most universally compatible but least efficient — only pick it if you specifically need playback on older devices.
+**Description:** Auto prefers AV1, HEVC, then H.264 on supported hardware. AV1 is the most efficient choice for tight size targets. HEVC has broad hardware support, and H.264 works with the widest range of players.
 
 ### Container
 **Tooltip:** Output file format wrapper. MP4 = most compatible, MKV = flexible, WEBM = web-native.
@@ -24,12 +24,12 @@ For each setting: a short **tooltip** (one line, suitable for hover text) and a 
 ### Target size (MB)
 **Tooltip:** Maximum output file size in megabytes. Set 0 to disable and use constant quality instead.
 
-**Description:** When set, the tool calculates the bitrate needed to fit your clip into this size and encodes accordingly. The Discord upload tier setting (below) will override this value when active. Setting to 0 disables size targeting and uses constant-quality encoding (CRF/CQP), which gives consistent quality but unpredictable file size — useful for archiving or when you don't have a hard size limit.
+**Description:** The app calculates a bitrate, measures the finished file, and retries at a lower bitrate if it exceeds the cap. Choose **Use target size** under Export size preset to set a custom cap in decimal megabytes. A target of 0 uses constant-quality encoding (CRF/CQP).
 
 ### Encode speed
 **Tooltip:** Quality vs speed trade-off. Quality is slowest and best; Fast is quickest. Sets the encoder preset.
 
-**Description:** Controls the encoder's internal preset, trading encoding time against quality. "Quality" is the slowest and best (the original default). "Balanced" is a solid middle ground — noticeably faster for a small quality cost. "Fast" is the quickest, for when turnaround matters more than the last few percent of quality. This affects encoding time, not the target file size.
+**Description:** Controls the encoder's internal preset, trading encoding time against quality. "Quality" is the slowest and best (SVT-AV1 preset 4, NVENC p7 with UHQ tuning for AV1). "Balanced" is a solid middle ground — noticeably faster for a small quality cost. "Fast" is the quickest, for when turnaround matters more than the last few percent of quality. This affects encoding time, not the target file size.
 
 ### Hardware-accelerated decoding
 **Tooltip:** GPU-decode the input video (-hwaccel auto). Falls back to software silently if unsupported.
@@ -48,17 +48,17 @@ For each setting: a short **tooltip** (one line, suitable for hover text) and a 
 ### Output height
 **Tooltip:** Output resolution. Auto picks the best height for your bitrate budget.
 
-**Description:** Auto matches output resolution to the available bitrate — e.g., 720p at 1.5 Mbps, 540p at 1 Mbps. Encoding 1440p at low bitrates produces blocky output that looks worse than a clean lower-resolution encode, so downscaling is almost always the right call for tight targets. "Source" keeps the original resolution unchanged. Manual options (1440/1080/720/540/480) force a specific height regardless of bitrate. Leave on Auto for size-targeted clips.
+**Description:** Source (the default) keeps the original height, which looks sharpest. Auto matches output height to the bitrate, codec and frame rate, lowering it only for tight budgets with AV1. Manual options set a maximum height.
 
 ### Encoder quality mode
-**Tooltip:** When to switch from hardware to CPU encoding for better quality.
+**Tooltip:** GPU encoding (fast) or CPU encoding (slow, best quality per MB).
 
-**Description:** Auto switches to CPU encoding when the target bitrate is too low for hardware encoders to produce clean results — typically below ~2 Mbps for HEVC or ~1.5 Mbps for AV1. CPU encoders pull ahead at low bitrates because they can spend more time finding efficient compression. "Hardware always" never swaps (faster, but tight clips will look rougher). "Software always" always uses CPU (best quality, slowest). Auto is the best default.
+**Description:** GPU encodes on the graphics card and uses the CPU only when there is no GPU encoder for the codec or the GPU fails. CPU always uses the software encoder, which takes several times as long and looks somewhat better at the same size.
 
-### Two-pass encoding
-**Tooltip:** Analyze the clip first, then encode for accurate size targeting and better quality distribution.
+### Two-pass / hardware analysis
+**Tooltip:** Analyze the video to distribute the bitrate more effectively.
 
-**Description:** First pass builds a complexity map of the entire clip (which scenes are busy vs static); second pass uses that map to allocate bits precisely where they're needed. Hits the target size within 1–2% (versus 5–15% overshoot single-pass can produce) AND produces visibly better output by spending bits on complex moments instead of static ones. Costs about 1.5–1.8× the encode time. Highly recommended whenever a target size is set — pure upside.
+**Description:** Enables a separate analysis pass on supported CPU encoders. On supported GPUs, it enables NVENC multipass, AMF pre-analysis or QSV extended bitrate control.
 
 ### 10-bit output
 **Tooltip:** Higher color precision per pixel. Smoother gradients, less banding. HEVC/AV1 only.
@@ -76,9 +76,9 @@ For each setting: a short **tooltip** (one line, suitable for hover text) and a 
 **Description:** Sets how aggressively low-bitrate denoise cleans the picture (`light` / `medium` / `strong`, mapping to `hqdn3d` parameters). Stronger settings remove more noise and compression grain — giving the encoder more budget for real detail — at the cost of a softer image. Only takes effect when Low-bitrate denoise is on and video bitrate is below 1.5 Mbps.
 
 ### Frame rate
-**Tooltip:** Output frame rate. Auto drops a 60fps source toward 30 when the bitrate is tight. Minimum 30.
+**Tooltip:** Auto reduces high frame rates when the bitrate is tight.
 
-**Description:** Controls the output frame rate. "Auto" drops a high-fps source toward 30 fps when the bitrate budget is tight (60 fps spreads bits too thin at low budgets — fewer, better-encoded frames look smoother). "Don't change" keeps the source rate. Fixed options (60 / 48 / 30 / Custom) force a specific target. The output is never below 30 fps and never upscaled above the source rate. The fps filter is applied before scaling.
+**Description:** Auto halves 60 fps to 30 (50 to 25) below 1.5 Mbps of video. Fixed and custom settings select a target up to the source rate.
 
 ### HDR → SDR tone mapping
 **Tooltip:** Tone-map HDR sources to SDR (BT.709) so colors look right on normal displays.
@@ -97,22 +97,22 @@ For each setting: a short **tooltip** (one line, suitable for hover text) and a 
 ### Audio bitrate
 **Tooltip:** Audio quality. Auto scales with the size budget to free bits for video.
 
-**Description:** Auto adjusts audio bitrate based on the total budget — 192 kbps for loose targets, dropping progressively to 64 kbps for very tight ones — so audio doesn't eat into video's share. On a 10 MB / 60-second Discord clip, fixed 128 kbps audio would take ~13% of your total budget; Auto frees those bits for video. You can override with a fixed value if you have specific audio-quality requirements.
+**Description:** Auto adjusts audio bitrate from 192 down to 48 kbps as the budget tightens. Clips with no audio reserve their full media budget for video.
 
 ### Audio codec
 **Tooltip:** Audio compression. Opus is far better at low bitrates; AAC is more universally compatible.
 
-**Description:** Opus is significantly more efficient than AAC at low bitrates (under ~96 kbps) and produces clean speech and music even at tight budgets. AAC is the safe universal choice and pairs naturally with MP4 — guaranteed playback everywhere. Opus pairs naturally with MKV/WebM, but modern players including Discord handle Opus-in-MP4 fine. For tight Discord clips with Auto audio bitrate, Opus is the better pick.
+**Description:** Opus is significantly more efficient than AAC at low bitrates (under ~96 kbps) and produces clean speech and music even at tight budgets. AAC is the safe choice for MP4. Opus pairs naturally with MKV/WebM and plays in MP4 in desktop browsers; support on iPhones is less certain. Auto switches to Opus below 96 kbps and always for WebM.
 
 ### Loudness normalization
 **Tooltip:** EBU R128 loudness normalization (-16 LUFS) for consistent volume across clips.
 
-**Description:** Clips recorded from different games arrive at wildly different volumes. EBU R128 normalization (`loudnorm`, target -16 LUFS) brings every clip to a consistent loudness so a channel full of clips doesn't swing between whisper-quiet and ear-splitting. It is a light filter with no meaningful speed cost and only applies to FULL_ENCODE jobs (passthrough/stream-copy can't modify audio).
+**Description:** Clips recorded from different games arrive at wildly different volumes. EBU R128 normalization (`loudnorm`, target -16 LUFS) brings every clip to a consistent loudness so a channel full of clips doesn't swing between whisper-quiet and ear-splitting. It is a light filter with no meaningful speed cost. On passthrough and stream-copy jobs the video is copied untouched and only the audio is re-encoded.
 
 ### Volume boost
 **Tooltip:** Boost output loudness on top of normalization. Presets add +3 / +6 / +10 dB; Custom sets an exact dB gain.
 
-**Description:** Applies a fixed gain to the audio *after* loudness normalization, so it can push a clip louder than the -16 LUFS normalization target instead of being flattened back to it. The presets are Low (+3 dB), Medium (+6 dB) and High (+10 dB); Custom takes an exact decibel value (positive boosts, negative attenuates). "None" leaves the level untouched. Like normalization it only applies to FULL_ENCODE jobs, and it can be overridden per-clip from the editor.
+**Description:** Applies a fixed gain to the audio *after* loudness normalization, so it can push a clip louder than the -16 LUFS normalization target instead of being flattened back to it. The presets are Low (+3 dB), Medium (+6 dB) and High (+10 dB); Custom takes an exact decibel value (positive boosts, negative attenuates). "None" leaves the level untouched. A positive boost passes through a peak limiter so it does not clip, which means large boosts gain less loudness than their dB value. It can be overridden per-clip from the editor.
 
 ---
 
@@ -124,9 +124,9 @@ For each setting: a short **tooltip** (one line, suitable for hover text) and a 
 **Description:** Multiplies color saturation across the entire clip. 100% leaves the source unchanged and preserves the lossless stream-copy fast path for cut-only operations. Values above 100% boost color intensity (useful for muted-looking gameplay capture); below 100% desaturates. Any deviation from 100% means the clip must be re-encoded even for a simple cut, so leave at 100% by default and adjust per-clip when you actually want a color tweak.
 
 ### Stretch to 16:9
-**Tooltip:** Auto-crop black borders and stretch to 16:9. For 4:3 stretched-resolution gameplay.
+**Tooltip:** Detect black bars and stretch footage to a 16:9 frame.
 
-**Description:** Detects and removes black borders, then scales the content to fill a 16:9 frame with 1:1 pixel aspect. Designed for 4:3 gameplay captures (CS-style stretched resolutions) that you want filling the frame on a 16:9 display. On upload the app inspects the source aspect ratio and uses this as a per-clip default — on for non-16:9 sources, off for 16:9 ones — but the per-clip control in the editor still overrides it. Black-bar detection (`cropdetect`) runs lazily, only when stretch is actually enabled for a clip, so plain uploads stay fast. Applied to footage that is genuinely 16:9 it would distort the image, so the app warns when no black bars are found.
+**Description:** Applies automatically to footage wider or narrower than 16:9 when enabled. The per-clip control can force it on or off. Export detects and crops black bars, then stretches the picture to an exact 16:9 frame with square pixels. Footage without black bars also stretches to 16:9.
 
 ### FFmpeg path
 **Tooltip:** Folder containing ffmpeg.exe and ffprobe.exe. Relative paths resolve from the program directory.
@@ -156,15 +156,15 @@ For each setting: a short **tooltip** (one line, suitable for hover text) and a 
 
 ## Discord
 
-### Upload tier
-**Tooltip:** Discord's file-size limit by plan. Overrides the Target size value above.
+### Export size preset
+**Tooltip:** Choose a fixed cap or use the target size in Encoder settings.
 
-**Description:** Sets the target size automatically based on your Discord plan: Free (10 MB), Nitro Basic (50 MB), Nitro (500 MB). Overrides the manual "Target size" field to prevent uploading clips that would be rejected. Pick whichever matches your account.
+**Description:** Choose a fixed cap of 20, 50 or 500 MB, or choose **Use target size** to enter your own cap.
 
 ### Auto-retry on size reject
 **Tooltip:** If Discord rejects the upload as too large, re-encode at 80% size and try again once.
 
-**Description:** Safety net for when the initial encode overshoots Discord's limit (rare with two-pass enabled, more common with single-pass). If Discord refuses the upload with a size error, the tool re-encodes at 80% of the previous target and retries once. Means the occasional clip will be silently re-encoded at lower quality without warning, so enable only if you'd rather have a delivered clip than a failed upload.
+**Description:** If Discord rejects an export with a size error, the app re-encodes at 80% of the exported file size and tries the upload once more.
 
 ### Mode
 **Tooltip:** How to send to Discord. Webhook = simple URL. Token = your user/bot account.

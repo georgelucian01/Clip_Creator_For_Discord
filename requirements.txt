@@ -12,3 +12,7 @@ Werkzeug>=3.0
 # Dev-only - the smoke test suite in tests/. Not bundled into the .exe.
 # Install with: pip install pytest
 # pytest>=8.0
+
+# Optional - only needed for the "Get token via browser" helper in Settings.
+# pip install playwright   (browsers are NOT downloaded; ZEN/Chrome/etc. are launched directly)
+# playwright>=1.40

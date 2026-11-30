@@ -102,6 +102,12 @@ def test_decide_mode_frame_accurate_forces_encode():
     assert "frameAccurateCut" in reason
 
 
+def test_decide_mode_frame_accurate_keeps_short_trims():
+    mode, _, _ = a.decide_mode(Path("x.mp4"), _info(),
+                               _opts(frameAccurateCut=True), [(0.05, 60)])
+    assert mode == "FULL_ENCODE"
+
+
 @pytest.mark.parametrize("opts_over", [
     {"stretch": True},
     {"vibrance": 1.4},
@@ -162,33 +168,29 @@ def test_pick_resolution_caps_at_source():
 
 # ---------- pick_encoder ----------
 def test_pick_encoder_software_always():
-    enc, swapped, _ = a.pick_encoder("hevc", "nvidia", 5000, "software_always")
+    enc, swapped, _ = a.pick_encoder("hevc", "nvidia", "software_always")
     assert enc == "libx265" and swapped is True
 
 
 def test_pick_encoder_hardware_always():
-    enc, swapped, _ = a.pick_encoder("hevc", "amd", 100, "hardware_always")
+    enc, swapped, _ = a.pick_encoder("hevc", "amd", "hardware_always")
     assert enc == "hevc_amf" and swapped is False
 
 
-def test_pick_encoder_auto_low_bitrate_swaps_to_cpu():
-    enc, swapped, _ = a.pick_encoder("av1", "amd", 500, "auto")
-    assert enc == "libsvtav1" and swapped is True
-
-
-def test_pick_encoder_auto_high_bitrate_keeps_hardware():
-    enc, swapped, _ = a.pick_encoder("h264", "nvidia", 8000, "auto")
-    assert enc == "h264_nvenc" and swapped is False
+def test_pick_encoder_auto_stays_on_gpu():
+    for codec in ("h264", "av1"):
+        enc, swapped, _ = a.pick_encoder(codec, "nvidia", "auto")
+        assert enc == f"{codec}_nvenc" and swapped is False
 
 
 def test_pick_encoder_cpu_hardware_never_swaps():
-    enc, swapped, _ = a.pick_encoder("h264", "cpu", 100, "auto")
+    enc, swapped, _ = a.pick_encoder("h264", "cpu", "auto")
     assert enc == "libx264" and swapped is False
 
 
 # ---------- pick_audio_bitrate ----------
 @pytest.mark.parametrize("total,expect", [
-    (5000, 192), (3000, 128), (1500, 96), (500, 64), (None, 128),
+    (5000, 192), (3000, 128), (1500, 96), (1000, 64), (500, 48), (None, 128),
 ])
 def test_pick_audio_bitrate_auto(total, expect):
     assert a.pick_audio_bitrate(total, "auto") == expect
@@ -289,9 +291,9 @@ def test_resolve_target_fps_custom():
     assert fps == 40
 
 
-def test_resolve_target_fps_floor_is_30():
-    fps, _ = a.resolve_target_fps({"fpsMode": "10"}, 60, 5000)
-    assert fps == 30
+def test_resolve_target_fps_honors_custom_below_30():
+    fps, _ = a.resolve_target_fps({"fpsMode": "custom", "fpsCustom": 24}, 60, 5000)
+    assert fps == 24
 
 
 def test_resolve_target_fps_auto_tight_budget_drops_to_30():
@@ -347,10 +349,85 @@ def test_build_filters_stretch_with_detected_crop():
     assert any("setsar=1" == f for f in vf)
 
 
-def test_build_filters_stretch_without_bars_warns():
-    vf, notes = a.build_filters({"stretch": True}, _finfo(detected_crop=None),
-                                240, 240, None, "h264")
-    assert any("WARNING" in n for n in notes)
+@pytest.mark.parametrize("width", [640, 1120])
+def test_build_filters_stretch_without_bars(width):
+    vf, _ = a.build_filters({"stretch": True}, _finfo(width=width, height=480),
+                            480, 360, None, "h264")
+    assert "scale=640:360:flags=lanczos" in vf
+    assert "setsar=1" in vf
+
+
+def test_size_budget_does_not_charge_for_missing_audio():
+    total, audio, video = a.size_budget(10, 60, False, 192)
+    assert audio == 0 and video == total
+    assert total == pytest.approx(1293.333)
+
+
+def test_10mb_budget_uses_even_cadence_and_more_bits_per_frame():
+    _, _, video = a.size_budget(10, 60, True, "auto")
+    fps, _ = a.resolve_target_fps({"fpsMode": "auto"}, 60, video)
+    height, _ = a.pick_resolution(video, 1080, "auto", "av1", fps)
+    assert fps == 30
+    assert height == 1080
+
+
+@pytest.mark.parametrize("kbps,fps,expect", [
+    (9000, 60, 1440), (1600, 60, 1440), (800, 60, 1440), (600, 30, 1440),
+    (500, 60, 1080), (450, 30, 1080), (200, 30, 1080), (150, 30, 720),
+])
+def test_av1_resolution_ladder(kbps, fps, expect):
+    assert a.pick_resolution(kbps, 1440, "auto", "av1", fps)[0] == expect
+
+
+def test_fps_auto_never_picks_48():
+    assert a.resolve_target_fps({"fpsMode": "auto"}, 60, 1800) == (None, None)
+
+
+def test_av1_nvenc_uhq_has_compatible_fallback():
+    assert "uhq" in a.bitrate_mode_args("av1_nvenc", "quality")
+    assert "uhq" not in a.bitrate_mode_args("av1_nvenc", "quality", enhanced=False)
+    assert "uhq" not in a.bitrate_mode_args("hevc_nvenc", "quality")
+    assert "-bf" not in a.structural_args("av1_nvenc", "av1", {}, 60, 10)
+    assert "-lookahead_level" in a.bitrate_mode_args("av1_nvenc", "balanced")
+    for args in (a.bitrate_mode_args("av1_nvenc", "balanced", enhanced=False),
+                 a.bitrate_mode_args("hevc_nvenc", "balanced"),
+                 a.bitrate_mode_args("av1_nvenc", "quality")):
+        assert "-lookahead_level" not in args
+
+
+def test_auto_codec_prefers_available_gpu_hevc_over_software_av1(monkeypatch):
+    monkeypatch.setattr(a, "AVAILABLE_ENCODERS", {"hevc_nvenc": True, "libsvtav1": True})
+    assert a.resolve_codec({"codec": "auto", "hardware": "auto"}) == "hevc"
+    assert a.resolve_codec({"codec": "auto", "hardware": "cpu"}) == "av1"
+
+
+def test_nvenc_profiles_select_different_multipass_modes():
+    assert "fullres" in a.bitrate_mode_args("av1_nvenc", "quality")
+    assert "qres" in a.bitrate_mode_args("av1_nvenc", "balanced")
+    assert "-multipass" not in a.bitrate_mode_args("av1_nvenc", "quality", multipass=False)
+
+
+def test_oversized_stream_copy_is_reencoded_and_measured(tmp_path, monkeypatch):
+    source = tmp_path / "source.mp4"
+    output = tmp_path / "output.mp4"
+    staging = tmp_path / "work"
+    staging.mkdir()
+    calls = []
+
+    def fake_encode(_job_id, cmd, _duration, _progress):
+        calls.append(cmd)
+        Path(cmd[-1]).write_bytes(b"\0" * (800_000 if len(calls) == 3 else 1_200_000))
+        assert not output.exists()
+
+    monkeypatch.setattr(a, "run_ffmpeg_with_progress", fake_encode)
+    summary = a.process_clip("test", source, output, [(3, 13)],
+                             _opts(targetSizeMb=1, twoPass=False, hardware="cpu",
+                                   normalizeAudio=False),
+                             _info(vbitrate=500), staging, lambda _: None)
+    assert "stream copy exceeded" in summary
+    assert "size retry" in summary
+    assert output.stat().st_size == 800_000
+    assert int(calls[2][calls[2].index("-b:v") + 1][:-1]) < int(calls[1][calls[1].index("-b:v") + 1][:-1])
 
 
 def test_build_filters_low_bitrate_denoise():
@@ -407,7 +484,8 @@ def test_resolve_volume_db(val, db):
 def test_audio_filters_loudnorm_then_volume():
     afx = a.audio_filters(True, 6.0)
     assert afx[0].startswith("loudnorm")
-    assert afx[-1] == "volume=6.0dB"
+    assert afx[1] == "volume=6.0dB"
+    assert afx[-1].startswith("alimiter")
 
 
 def test_audio_filters_normalize_only():
@@ -415,7 +493,13 @@ def test_audio_filters_normalize_only():
 
 
 def test_audio_filters_volume_only():
-    assert a.audio_filters(False, 10.0) == ["volume=10.0dB"]
+    assert a.audio_filters(False, 10.0)[0] == "volume=10.0dB"
+    assert a.audio_filters(False, -3.0) == ["volume=-3.0dB"]
+
+
+def test_audio_output_args_downmixes_only_surround():
+    assert a.audio_output_args({"channels": 2}) == ["-ar", "48000"]
+    assert a.audio_output_args({"channels": 6})[-2:] == ["-ac", "2"]
 
 
 def test_audio_filters_none():
@@ -455,3 +539,91 @@ def test_verify_encoder_falls_back_when_unavailable(monkeypatch):
     monkeypatch.setitem(a.AVAILABLE_ENCODERS, "av1_amf", False)
     enc, note = a.verify_encoder("av1_amf")
     assert enc == "libsvtav1" and note
+
+
+@pytest.mark.parametrize("segments,steps", [([(0, 60)], 1), ([(5, 20)], 2)])
+def test_copy_paths_normalize_audio_without_touching_video(tmp_path, monkeypatch,
+                                                           segments, steps):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"x")
+    staging = tmp_path / "work"
+    staging.mkdir()
+    calls = []
+
+    def fake_encode(_job_id, cmd, _duration, _progress):
+        calls.append(cmd)
+        Path(cmd[-1]).write_bytes(b"x")
+
+    monkeypatch.setattr(a, "run_ffmpeg_with_progress", fake_encode)
+    a.process_clip("test", source, tmp_path / "out.mp4", segments, _opts(),
+                   _info(has_audio=True), staging, lambda _: None)
+    assert len(calls) == steps
+    last = calls[-1]
+    assert last[last.index("-c:v") + 1] == "copy"
+    assert "loudnorm" in last[last.index("-af") + 1]
+
+
+@pytest.mark.parametrize("gpu_bytes,encoders", [
+    (900_000, ["av1_nvenc"]), (1_200_000, ["av1_nvenc", "libsvtav1"]),
+])
+def test_discord_retry_uses_gpu_and_falls_back_when_too_big(tmp_path, monkeypatch,
+                                                           gpu_bytes, encoders):
+    used = []
+
+    def fake_run(cmd, **_kw):
+        used.append(cmd[cmd.index("-c:v") + 1])
+        Path(cmd[-1]).write_bytes(b"x" * (gpu_bytes if used[-1] == "av1_nvenc" else 900_000))
+        return type("R", (), {"returncode": 0, "stderr": ""})()
+
+    monkeypatch.setattr(a.subprocess, "run", fake_run)
+    monkeypatch.setattr(a, "probe_video", lambda _p: _info(has_audio=True))
+    monkeypatch.setattr(a, "load_config", lambda: {"hardware": "nvidia"})
+    monkeypatch.setattr(a, "get_bins", lambda: ("ffmpeg", "ffprobe"))
+    monkeypatch.setattr(a, "AVAILABLE_ENCODERS", {"av1_nvenc": True})
+    a._shrink_output(tmp_path / "clip.mp4", 1.0)
+    assert used == encoders
+
+
+@pytest.mark.parametrize("hardware,encoder,seconds,peak", [
+    ("nvidia", "av1_nvenc", 30, 1), ("nvidia", "av1_nvenc", 90, 2), ("amd", "av1_amf", 30, 2),
+])
+def test_av1_nvenc_peak_depends_on_clip_length(tmp_path, monkeypatch,
+                                               hardware, encoder, seconds, peak):
+    staging = tmp_path / "work"
+    staging.mkdir()
+    calls = []
+
+    def fake_encode(_job_id, cmd, _duration, _progress):
+        calls.append(cmd)
+        Path(cmd[-1]).write_bytes(b"x")
+
+    monkeypatch.setattr(a, "run_ffmpeg_with_progress", fake_encode)
+    monkeypatch.setattr(a, "output_decodes_ok", lambda _p: True)
+    monkeypatch.setattr(a, "AVAILABLE_ENCODERS", {encoder: True})
+    a.process_clip("test", tmp_path / "in.mp4", tmp_path / "out.mp4", [(0, seconds)],
+                   _opts(codec="av1", hardware=hardware, targetSizeMb=20, vibrance=1.2),
+                   _info(has_audio=True, duration=120.0), staging, lambda _: None)
+    cmd = calls[0]
+    assert cmd[cmd.index("-c:v") + 1] == encoder
+    rate = int(cmd[cmd.index("-b:v") + 1][:-1])
+    assert abs(int(cmd[cmd.index("-maxrate") + 1][:-1]) - rate * peak) <= 1
+
+
+def test_long_clip_retry_caps_the_peak_at_the_same_rate(tmp_path, monkeypatch):
+    staging = tmp_path / "work"
+    staging.mkdir()
+    calls = []
+
+    def fake_encode(_job_id, cmd, _duration, _progress):
+        calls.append(cmd)
+        Path(cmd[-1]).write_bytes(b"x" * (21_000_000 if len(calls) == 1 else 19_000_000))
+
+    monkeypatch.setattr(a, "run_ffmpeg_with_progress", fake_encode)
+    monkeypatch.setattr(a, "output_decodes_ok", lambda _p: True)
+    monkeypatch.setattr(a, "AVAILABLE_ENCODERS", {"av1_nvenc": True})
+    a.process_clip("test", tmp_path / "in.mp4", tmp_path / "out.mp4", [(0, 90)],
+                   _opts(codec="av1", hardware="nvidia", targetSizeMb=20, vibrance=1.2),
+                   _info(has_audio=True, duration=120.0), staging, lambda _: None)
+    first, second = ({k: c[c.index(k) + 1] for k in ("-b:v", "-maxrate")} for c in calls)
+    assert len(calls) == 2 and second["-b:v"] == first["-b:v"] == second["-maxrate"]
+    assert first["-maxrate"] != first["-b:v"]

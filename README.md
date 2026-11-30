@@ -14,13 +14,15 @@ Built as a Flask app; ships as a single `ClipCreator.exe` for Windows.
   passthrough, lossless stream-copy cut, or a full re-encode
 - **Work queue** — upload many files, edit one at a time; **DONE** pushes each
   clip to background processing and loads the next one
-- **Stretch to 16:9** with auto crop-detect — auto-enabled for non-16:9 sources
+- **Stretch to 16:9** with black-bar detection for ultrawide and narrower sources
 - **Vibrance** boost and a post-normalization **volume boost**
-- **Compress to a target size** (or a Discord tier) with per-codec bitrate
-  ceilings, optional two-pass, and auto resolution / encoder / fps tuning
+- **20 MB AV1 presets** (Smart, Best Quality, Fast) at source resolution, with
+  adaptive frame rate and audio bitrate. The app measures the result and retries
+  oversized exports from the source.
 - **Codec / container conversion** — H.264 / HEVC / AV1 in MP4 / MKV / WebM
-- **Hardware acceleration** — AMD AMF, NVIDIA NVENC, Intel QSV, or CPU, with a
-  startup capability probe and automatic CPU fallback for flaky encoders
+- **Hardware acceleration** — auto-detect or AMD AMF, NVIDIA NVENC, Intel QSV,
+  or CPU; the startup capability probe picks the family your machine actually
+  supports, and the pipeline falls back to the CPU equivalent for flaky encoders
 - **HDR → SDR tone mapping** and EBU R128 loudness normalization
 - **Discord upload** — webhook (recommended) *or* user-token / Bot / Bearer
 - **Background jobs** with progress polling, cancellation and restart recovery
@@ -122,13 +124,13 @@ detail. A few of the most-used keys:
 | Key | Default | Notes |
 |---|---|---|
 | `ffmpegPath` | `ffmpeg/bin` | Folder with `ffmpeg.exe` / `ffprobe.exe`. Empty = system PATH. |
-| `hardware` | `amd` | `cpu` / `amd` / `nvidia` / `intel` |
-| `codec` | `hevc` | `h264` / `hevc` / `av1` |
+| `hardware` | `auto` | `auto` / `cpu` / `amd` / `nvidia` / `intel` — `auto` picks the best validated family |
+| `codec` | `av1` | `auto` / `h264` / `hevc` / `av1`. Auto prefers available hardware codecs in the order AV1, HEVC, H.264. |
 | `container` | `mp4` | `mp4` / `mkv` / `webm` |
-| `targetSizeMb` | `25` | Hard cap. `0` = quality mode (CRF/CQ). Discord tier overrides it. |
-| `discordTier` | `free` | `free` (10 MB) / `basic` (50 MB) / `nitro` (500 MB) |
+| `targetSizeMb` | `20` | Hard cap in decimal MB. `0` = quality mode (CRF/CQ). Choose `custom` to use this value. |
+| `discordTier` | `free` | Size preset. `custom` uses the target size, `free` caps at 20 MB, `basic` at 50 MB, and `nitro` at 500 MB. |
 | `vibrance` | `1.0` | 1.0 = neutral, 1.2 = +20% saturation |
-| `stretch` | `false` | Auto-crop borders & scale to 16:9 (auto-set per clip by aspect ratio) |
+| `stretch` | `false` | Automatically stretch sources wider or narrower than 16:9. The editor offers per-clip overrides. |
 | `volumeBoost` | `none` | `none` / `low` / `medium` / `high`, or a dB number |
 | `doneAction` | `process` | DONE default: `process` / `process_send` |
 | `cleanupDays` | `14` | Delete `uploads/` & `output/` files older than N days (`0` = never) |

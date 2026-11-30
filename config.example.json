@@ -3,7 +3,7 @@
   "hardware": "amd",
   "codec": "av1",
   "container": "webm",
-  "targetSizeMb": 10,
+  "targetSizeMb": 20,
   "vibrance": 1,
   "stretch": true,
   "discordMode": "webhook",

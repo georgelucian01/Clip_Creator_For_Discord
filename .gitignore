@@ -1,0 +1,15 @@
+# user data / config (never commit - config.json holds Discord secrets)
+config.json
+custom_presets.json
+encoder_cache.json
+jobs_state.json
+uploads/
+output/
+# python build artifacts
+__pycache__/
+.pytest_cache/
+*.pyc
+# local-only: benchmark harness, results, screenshots
+benchmarks/
+# personal parked notes
+TODO-discord-token-browser-capture.md
