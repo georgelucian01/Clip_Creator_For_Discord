@@ -1,15 +1,16 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for Clip Creator.
 
-Build:  .venv\\Scripts\\pyinstaller.exe clip_creator.spec --clean
+Build:  .venv\\Scripts\\pyinstaller.exe clip_creator.spec --clean --noconfirm
 Output: dist\\ClipCreator.exe (single file, console attached)
 
-ffmpeg/, uploads/, output/, config.json are NOT bundled — they live next to
-the .exe at runtime.
+Bundled: templates/, static/ (including docs.md and favicon.svg) and waitress,
+which the frozen app uses instead of the Werkzeug development server.
+
+NOT bundled: ffmpeg/, uploads/, output/, config.json live next to the .exe at
+runtime; see README "Bundled FFmpeg".
 """
 from PyInstaller.utils.hooks import collect_submodules
-
-block_cipher = None
 
 a = Analysis(
     ['launcher.py'],
@@ -19,7 +20,12 @@ a = Analysis(
         ('templates', 'templates'),
         ('static', 'static'),
     ],
-    hiddenimports=collect_submodules('flask') + collect_submodules('werkzeug'),
+    hiddenimports=(
+        collect_submodules('flask')
+        + collect_submodules('werkzeug')
+        + collect_submodules('waitress')
+        + ['waitress']
+    ),
     hookspath=[],
     runtime_hooks=[],
     excludes=[
@@ -30,12 +36,10 @@ a = Analysis(
         'pytest', 'tkinter', 'customtkinter', 'pygame',
         'openai', 'anthropic', 'langchain', 'langchain_core',
         'discord', 'aiohttp', 'sqlalchemy', 'alembic',
-        # optional browser-token helper; its driver adds ~40 MB and it is unverified
-        'playwright',
     ],
     noarchive=False,
 )
-pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,

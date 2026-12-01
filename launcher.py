@@ -11,7 +11,7 @@ import threading
 import time
 import webbrowser
 
-from app import app, BASE_DIR
+from app import BASE_DIR, FROZEN, app, startup_async, startup_fast
 
 HOST = "127.0.0.1"
 PORT = 5000
@@ -47,6 +47,10 @@ def open_browser_when_ready(url: str, timeout: float = 8.0) -> None:
 
 def main() -> None:
     global PORT, URL
+    # app.py no longer runs startup work at import (O2): do the cheap half here
+    # and let the encoder probe run in the background.
+    startup_fast()
+    startup_async()
     PORT = find_free_port(PORT)
     URL = f"http://{HOST}:{PORT}/"
 
@@ -61,6 +65,11 @@ def main() -> None:
 
     threading.Thread(target=open_browser_when_ready, args=(URL,), daemon=True).start()
 
+    if FROZEN:
+        # Never ship the Werkzeug development server in the exe.
+        from waitress import serve
+        serve(app, host=HOST, port=PORT, threads=8)
+        return
     # use_reloader=False is critical when frozen — the reloader spawns a child
     # process that PyInstaller can't handle.
     app.run(host=HOST, port=PORT, debug=False, threaded=True, use_reloader=False)

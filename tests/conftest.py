@@ -17,6 +17,15 @@ if str(ROOT) not in sys.path:
 
 import app as clipapp  # noqa: E402
 
+# The app no longer probes encoders at import (O2): the probe moved behind
+# startup/main(). Tests that parametrize over usable hardware need it, so run it
+# explicitly once here - the result is cached in encoder_cache.json.
+try:
+    clipapp.AVAILABLE_ENCODERS.update(clipapp.probe_encoders())
+    clipapp.ENCODER_PROBE_STATE["status"] = "ready"
+except Exception:  # pragma: no cover - ffmpeg-less boot still collects tests
+    pass
+
 FFMPEG, FFPROBE = clipapp.get_bins()
 
 

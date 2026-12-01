@@ -1,4 +1,4 @@
-"""Clip Creator - Flask backend (smart pipeline edition).
+"""Clip Creator - Flask backend.
 
 Three-mode pipeline that avoids re-encoding whenever possible:
   PASSTHROUGH      - copy the file untouched (no cut, no filters, fits target)
@@ -11,11 +11,14 @@ user token, Bearer, Bot, or webhook URL.
 """
 from __future__ import annotations
 
+import bisect
+import contextlib
 import hashlib
 import json
 import logging
 import math
 import os
+import random
 import re
 import secrets
 import shutil
@@ -44,9 +47,16 @@ FROZEN = getattr(sys, "frozen", False)
 BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 BASE_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
 
+APP_VERSION = "5.2.0"
+# Filled by the optional one-shot GitHub Releases check (D1).
+UPDATE_STATE: dict = {"latest": None, "url": None, "checked": 0.0, "error": None}
+
 UPLOAD_DIR = BASE_DIR / "uploads"
 OUTPUT_DIR = BASE_DIR / "output"
 CONFIG_FILE = BASE_DIR / "config.json"
+# Human names / captions for outputs, keyed by filename. A JSON sidecar keeps
+# output/ itself free of dotfiles and stays trivially deletable.
+OUTPUT_META_FILE = BASE_DIR / "output_meta.json"
 # User-saved custom presets - a sidecar next to config.json (never shares the
 # secrets-bearing config file).
 CUSTOM_PRESETS_FILE = BASE_DIR / "custom_presets.json"
@@ -80,6 +90,7 @@ DEFAULT_CONFIG = {
     "discordWebhook": "",
     # --- smart pipeline (new) ---
     "frameAccurateCut": False,         # true forces FULL_ENCODE for exact cuts
+    "frameAccurateCutMode": "auto",    # auto | always | never - see decide_mode()
     "outputHeight": "source",          # auto | source | 1440 | 1080 | 720 | 540 | 480
     "encoderQualityMode": "auto",      # auto | hardware_always | software_always
     "encodeSpeed": "quality",          # quality | balanced | fast - encoder preset
@@ -104,6 +115,9 @@ DEFAULT_CONFIG = {
     # --- phase 4 ---
     "volumeBoost": "none",             # none | low | medium | high | numeric dB
     "cleanupDays": 14,                 # delete uploads/output older than N days (0=never)
+    # --- phase 5 / plan rewrite ---
+    "retainUploadsDays": 2,            # uploads live this long after use (0 = manual only)
+    "updateCheck": True,               # check GitHub Releases once on startup (opt-out)
 }
 
 app = Flask(__name__,
@@ -111,11 +125,91 @@ app = Flask(__name__,
             template_folder=str(BUNDLE_DIR / "templates"))
 app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024 * 1024  # 4 GB upload cap
 
+# Per-process secret injected into index.html. Mutating API calls must echo it
+# in X-Api-Token: a page on another origin cannot read the token, so even a
+# DNS-rebinding read of the UI is not enough to drive the API.
+API_TOKEN = secrets.token_urlsafe(24)
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _origin_allowed() -> bool:
+    """Allow only same-origin (or origin-less, e.g. curl) mutating requests.
+    The *origin* host must itself be a loopback name - never just the request's
+    own Host header, which an attacker can forge."""
+    origin = request.headers.get("Origin")
+    if not origin:
+        return True
+    try:
+        scheme, rest = origin.split("://", 1)
+    except ValueError:
+        return False
+    scheme = scheme.lower()
+    if scheme not in ("http", "https"):
+        return False
+    host, _, port = rest.rstrip("/").partition(":")
+    host = host.lower()
+    if host not in _LOCAL_HOSTS:
+        return False
+    req_host, _, req_port = request.host.partition(":")
+    req_host = req_host.lower()
+    if host != req_host:
+        # 127.0.0.1 and localhost are the same machine; nothing else is.
+        if {host, req_host} != {"127.0.0.1", "localhost"}:
+            return False
+    want_port = port or ("443" if scheme == "https" else "80")
+    have_port = req_port or ("443" if request.scheme == "https" else "80")
+    return want_port == have_port
+
+
+@app.before_request
+def _guard_api_requests():
+    """B-SEC1: local-origin + API-token hardening for every mutating API call.
+    GETs stay open (they only read local files), which keeps <img>/<video>
+    tags working without headers."""
+    if not request.path.startswith("/api/"):
+        return None
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    if not _origin_allowed():
+        return jsonify({"error": "cross-origin request rejected"}), 403
+    if app.config.get("TESTING"):
+        return None
+    supplied = request.headers.get("X-Api-Token", "")
+    if not secrets.compare_digest(supplied, API_TOKEN):
+        return jsonify({"error": "missing or invalid API token"}), 403
+    return None
+
+
+@app.after_request
+def _security_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    return resp
+
 MB = 1_000_000
 VIDEO_FLOOR_KBPS = 150
 # AV1 NVENC: clips up to this long never encode twice; longer ones aim to use
 # the whole size budget and may need a second pass.
 LONG_CLIP_S = 60
+
+
+# ---------- atomic sidecar writes ----------
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write `text` to `path` atomically: a crash/power loss leaves either the
+    old or the new file, never a truncated one. Best-effort fsync; a read-only
+    directory degrades to a warning instead of raising into a request."""
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError as e:
+        log.warning("could not write %s: %s", path.name, e)
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
 
 
 # ---------- config ----------
@@ -132,11 +226,32 @@ def migrate_config(old_cfg: dict) -> tuple[dict, int]:
         else:
             n_new += 1
 
-    # --- handle renames here (example pattern for future use) ---
-    # if "oldKeyName" in old_cfg:
-    #     merged["newKeyName"] = old_cfg["oldKeyName"]
+    # --- schema migrations (old key -> new key / normalized value) ---
+    # C2c: the old boolean cut-precision switch becomes a three-state policy.
+    # Only configs that predate the policy key are remapped - a config already
+    # carrying `frameAccurateCutMode` is left alone.
+    if "frameAccurateCutMode" not in old_cfg and "frameAccurateCut" in old_cfg:
+        merged["frameAccurateCutMode"] = "always" if old_cfg["frameAccurateCut"] else "never"
 
     return merged, n_new
+
+
+def load_output_meta() -> dict:
+    """{filename: {display_name, caption}}; unreadable/malformed loads empty."""
+    try:
+        with open(OUTPUT_META_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.warning("output metadata read failed: %s", e)
+    return {}
+
+
+def save_output_meta(meta: dict) -> None:
+    _atomic_write_text(OUTPUT_META_FILE, json.dumps(meta, indent=2))
 
 
 def load_config() -> dict:
@@ -146,15 +261,20 @@ def load_config() -> dict:
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 merged, _ = migrate_config(json.load(f))
+                # The legacy boolean is superseded by frameAccurateCutMode for
+                # global settings; the bool survives only as a per-clip flag
+                # (the editor's "Make exact" button).
+                merged["frameAccurateCut"] = False
                 return merged
         except Exception as e:
             log.warning("config read failed: %s", e)
-    return DEFAULT_CONFIG.copy()
+    cfg = DEFAULT_CONFIG.copy()
+    cfg["frameAccurateCut"] = False
+    return cfg
 
 
 def save_config(cfg: dict) -> None:
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
+    _atomic_write_text(CONFIG_FILE, json.dumps(cfg, indent=2))
 
 
 def load_custom_presets() -> dict:
@@ -170,8 +290,7 @@ def load_custom_presets() -> dict:
 
 
 def save_custom_presets(presets: dict) -> None:
-    with open(CUSTOM_PRESETS_FILE, "w", encoding="utf-8") as f:
-        json.dump(presets, f, indent=2)
+    _atomic_write_text(CUSTOM_PRESETS_FILE, json.dumps(presets, indent=2))
 
 
 def migrate_config_file() -> None:
@@ -333,9 +452,93 @@ def probe_video(path: Path) -> dict:
     # demand from the FULL_ENCODE path. See ensure_crop().
     info["detected_crop"] = None
     info["crop_checked"] = False
+    # keyframe map is deferred too - filled the first time a cut is predicted or
+    # processed, never on upload. See keyframe_offset().
+    info["keyframes"] = None
+    info["keyframes_checked"] = False
     with _PROBE_LOCK:
         _PROBE_CACHE[key] = info
     return info
+
+
+# Keyframe timestamps per (path, mtime, size) - filled lazily, never at upload
+# time, so an upload response never waits on a packet scan.
+_KEYFRAME_CACHE: dict[tuple, list[float]] = {}
+_KEYFRAME_LOCK = threading.Lock()
+KEYFRAME_CACHE_CAP = 20_000
+
+
+def probe_keyframes(path: Path) -> list[float]:
+    """Timestamps (seconds) of the video stream's keyframes, without decoding.
+
+    `ffprobe -show_packets` reads packet headers only, so this is cheap even for
+    long recordings. Any failure (exotic container, missing ffprobe, corrupt
+    file) degrades to an empty list - callers must never raise on this.
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return []
+    key = (path.resolve(), st.st_mtime_ns, st.st_size)
+    with _KEYFRAME_LOCK:
+        cached = _KEYFRAME_CACHE.get(key)
+    if cached is not None:
+        return cached
+    _, ffprobe = get_bins()
+    try:
+        r = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_packets",
+             "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=120)
+    except Exception as e:
+        log.warning("keyframe probe failed for %s: %s", path.name, e)
+        return []
+    if r.returncode != 0:
+        return []
+    out: list[float] = []
+    for line in (r.stdout or "").splitlines():
+        parts = line.split(",")
+        if len(parts) < 2:
+            continue
+        t, flags = parts[0].strip(), parts[-1].strip()
+        if "K" not in flags:
+            continue
+        try:
+            out.append(float(t))
+        except ValueError:
+            pass
+    out.sort()
+    if len(out) > KEYFRAME_CACHE_CAP:
+        # keep a uniform sample plus the exact head/tail - offsets stay accurate
+        # near the ends, and a 20k-entry list is still tiny in memory.
+        step = math.ceil(len(out) / KEYFRAME_CACHE_CAP)
+        out = out[::step]
+    with _KEYFRAME_LOCK:
+        _KEYFRAME_CACHE[key] = out
+    return out
+
+
+def keyframe_offset(path: Path, start: float, info: dict | None = None) -> float:
+    """How much earlier than `start` the nearest preceding keyframe sits, in
+    seconds. 0.0 when unknown or when the requested start is itself a keyframe."""
+    if start <= 0:
+        return 0.0
+    frames = None
+    if info is not None:
+        frames = info.get("keyframes")
+        if frames is None:
+            frames = probe_keyframes(path)
+            with contextlib.suppress(Exception):
+                info["keyframes"] = frames
+                info["keyframes_checked"] = True
+    else:
+        frames = probe_keyframes(path)
+    if not frames:
+        return 0.0
+    i = bisect.bisect_right(frames, start + 1e-6) - 1
+    if i < 0:
+        return 0.0
+    return max(0.0, start - frames[i])
 
 
 def detect_crop(path: Path, duration: float) -> tuple[int, int, int, int] | None:
@@ -417,6 +620,12 @@ def encoder_for(codec: str, hardware: str) -> str:
 # Encoders this ffmpeg build supports AND that actually produce usable output
 # on this machine - validated once at startup, cached in encoder_cache.json.
 AVAILABLE_ENCODERS: dict[str, bool] = {}
+# O2: the expensive test encodes run in a background thread. `pending` means the
+# server is already serving requests and verify_encoder() trusts the configured
+# encoder until the probe reports back.
+ENCODER_PROBE_STATE: dict = {"status": "pending", "error": None}
+_ENCODER_PROBE_LOCK = threading.Lock()
+_ENCODER_PROBED = threading.Event()
 CPU_ENCODERS = ["libsvtav1", "libx265", "libx264"]
 HW_ENCODERS = ["hevc_amf", "h264_amf", "av1_amf", "hevc_nvenc", "h264_nvenc",
                "av1_nvenc", "hevc_qsv", "h264_qsv", "av1_qsv"]
@@ -556,6 +765,52 @@ def probe_encoders() -> dict[str, bool]:
     return result
 
 
+def ensure_encoders_probed(force: bool = False) -> dict[str, bool]:
+    """Run probe_encoders() once (thread-safe, idempotent). Called from a
+    background thread at startup so the first HTTP request never waits on up to
+    nine sequential test encodes."""
+    if _ENCODER_PROBED.is_set() and not force:
+        return AVAILABLE_ENCODERS
+    with _ENCODER_PROBE_LOCK:
+        if _ENCODER_PROBED.is_set() and not force:
+            return AVAILABLE_ENCODERS
+        try:
+            result = probe_encoders()
+            with _PROBE_LOCK:
+                AVAILABLE_ENCODERS.clear()
+                AVAILABLE_ENCODERS.update(result)
+            ENCODER_PROBE_STATE["status"] = "ready"
+            ENCODER_PROBE_STATE["error"] = None
+        except Exception as e:
+            log.warning("encoder probe failed: %s", e)
+            ENCODER_PROBE_STATE["status"] = "error"
+            ENCODER_PROBE_STATE["error"] = str(e)
+        finally:
+            _ENCODER_PROBED.set()
+    return AVAILABLE_ENCODERS
+
+
+_FFMPEG_HEALTH = {"at": 0.0, "ok": False, "version": "", "path": ""}
+
+
+def ffmpeg_status(force: bool = False) -> dict:
+    """Cached `ffmpeg -version` check - drives /api/health and the setup card."""
+    now = time.time()
+    if not force and now - _FFMPEG_HEALTH["at"] < 15:
+        return dict(_FFMPEG_HEALTH)
+    ffmpeg, _ = get_bins()
+    ok, version = False, ""
+    try:
+        r = subprocess.run([ffmpeg, "-version"], capture_output=True, text=True,
+                           timeout=8)
+        ok = r.returncode == 0
+        version = ((r.stdout or "").splitlines() or [""])[0].strip()
+    except Exception:
+        ok = False
+    _FFMPEG_HEALTH.update({"at": now, "ok": ok, "version": version, "path": ffmpeg})
+    return dict(_FFMPEG_HEALTH)
+
+
 def verify_encoder(encoder: str) -> tuple[str, str | None]:
     """If the chosen encoder is not usable on this machine (not in this ffmpeg
     build, or previously found to produce corrupt output), fall back to the CPU
@@ -658,11 +913,29 @@ def decide_mode(input_path: Path, info: dict, opts: dict,
         return ("FULL_ENCODE",
                 f"file {info['size']/MB:.1f}MB exceeds {target_mb}MB target", {})
 
+    # A stream-copy cut can only start on a keyframe: ffmpeg seeks back to the
+    # nearest preceding one, silently including footage the timeline showed as
+    # deleted. Probe the keyframe map so the decision can say how far back.
+    kf_offset = keyframe_offset(input_path, start, info)
+    fps = float(info.get("fps", 30.0) or 30.0)
+    two_frames = 2.0 / max(1.0, fps)
+    policy = str(opts.get("frameAccurateCutMode", "auto"))
+    if policy == "always":
+        return ("FULL_ENCODE",
+                "cut precision policy is always - exact cut requested",
+                {"keyframe_offset_s": kf_offset})
+    if policy == "auto" and cut_duration <= 120 and kf_offset > two_frames:
+        return ("FULL_ENCODE",
+                f"short cut starts up to {kf_offset:.2f}s after a keyframe - "
+                "re-encoding for an exact cut",
+                {"keyframe_offset_s": kf_offset})
+
     # cut only, no filters, no codec/container change - estimate copy output size.
     # input_bitrate x cut_duration + audio overhead, x1.05 for container overhead.
     total_kbps = info["vbitrate"] + info["abitrate"]
     predicted_bytes = (total_kbps * 1000 / 8) * cut_duration * 1.05
-    extra = {"predicted_mb": predicted_bytes / MB}
+    extra = {"predicted_mb": predicted_bytes / MB,
+             "keyframe_offset_s": kf_offset}
     if target_mb <= 0 or predicted_bytes <= target_mb * MB:
         return ("STREAM_COPY_CUT",
                 f"cut only - predicted ~{predicted_bytes/MB:.1f}MB fits target", extra)
@@ -928,7 +1201,7 @@ def _read_state() -> dict:
 
 def _write_state(data: dict) -> None:
     try:
-        JOBS_STATE_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        _atomic_write_text(JOBS_STATE_FILE, json.dumps(data, indent=2))
     except Exception as e:
         log.warning("could not persist job state: %s", e)
 
@@ -955,6 +1228,7 @@ def _register_job(job_id: str, items: list, opts: dict,
         JOBS[job_id] = {
             "status": "queued", "stage": "queued", "progress": 0.0, "done": 0,
             "total": len(items), "outputs": [], "errors": [], "summaries": [],
+            "captions": {}, "items": list(items),
             "proc": None, "cancel_requested": False, "log": [],
             "created": time.time(), "signature": signature, "details": details,
         }
@@ -1281,7 +1555,7 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
     limit_bytes = int(target_mb * MB)
     candidate = temp_dir / output_path.name
 
-    mode, reason, _ = decide_mode(input_path, info, opts, segments)
+    mode, reason, decision_extra = decide_mode(input_path, info, opts, segments)
     log.info("[%s] mode=%s - %s", job_id, mode, reason)
 
     volume_db = resolve_volume_db(opts.get("volumeBoost", "none"))
@@ -1327,6 +1601,16 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
             raise JobCancelled()
         if not limit_bytes or candidate.stat().st_size <= limit_bytes:
             candidate.replace(output_path)
+            # The output is new even when its bytes are old: shutil.copy2
+            # preserved the source mtime, which buried fresh passthroughs in
+            # "Newest" sorting and let cleanup delete them prematurely.
+            with contextlib.suppress(OSError):
+                os.utime(output_path, None)
+            if mode == "STREAM_COPY_CUT":
+                offset = float(decision_extra.get("keyframe_offset_s") or 0.0)
+                if offset > 0.05:
+                    reason += (f"; the cut starts up to {offset:.2f}s before the "
+                               "requested in-point (keyframe-aligned)")
             on_progress(1.0)
             return f"{label} - {reason}"
         reason = ("stream copy" if not passthrough else "passthrough") + " exceeded the size limit"
@@ -1343,6 +1627,11 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
         ensure_crop(input_path, info)
 
     notes: list[str] = []
+    # Auditability: say which cut-precision policy produced this re-encode.
+    if bool(opts.get("frameAccurateCut")):
+        notes.append("cut precision: exact (per-clip 'Make exact')")
+    else:
+        notes.append(f"cut precision: {opts.get('frameAccurateCutMode', 'auto')}")
     if multi:
         notes.append(f"multi-segment: {len(segments)} keep-segments joined "
                      f"(total {total_kept:.1f}s kept)")
@@ -1633,6 +1922,39 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
     return summary
 
 
+def clean_output_stem(raw: str) -> str:
+    """A human-readable stem: drop the upload's leading unix-ms timestamp and
+    sanitize to a portable character set."""
+    stem = Path(str(raw or "clip")).stem
+    stem = re.sub(r"^\d{10,}_", "", stem)
+    stem = re.sub(r"[^A-Za-z0-9._ -]+", "_", stem).strip(" ._")
+    return stem[:80] or "clip"
+
+
+def human_output_name(stem: str, kept_s: float, output_path: Path) -> str:
+    """`sample_cut_12s_4.2MB_ab12cd34.mp4` - readable in the drawer and Discord."""
+    try:
+        size_mb = output_path.stat().st_size / MB
+    except OSError:
+        size_mb = 0.0
+    suffix = output_path.suffix or ".mp4"
+    return (f"{stem}_{kept_s:g}s_{size_mb:.1f}MB_"
+            f"{output_path.stem.rsplit('_', 1)[-1][:8]}{suffix}")
+
+
+def _unique_output_path(name: str) -> Path:
+    """Collision-safe: `x.mp4` -> `x_2.mp4` -> `x_3.mp4`."""
+    candidate = OUTPUT_DIR / name
+    if not candidate.exists():
+        return candidate
+    stem, suffix = candidate.stem, candidate.suffix
+    for n in range(2, 1000):
+        alt = OUTPUT_DIR / f"{stem}_{n}{suffix}"
+        if not alt.exists():
+            return alt
+    return candidate
+
+
 def run_job(job_id: str, items: list[dict], opts: dict) -> None:
     """Job worker thread. Waits on the concurrency semaphore (status 'queued'
     until a slot frees), then processes every item."""
@@ -1656,9 +1978,7 @@ def run_job(job_id: str, items: list[dict], opts: dict) -> None:
                 if not input_path or not input_path.exists():
                     raise FileNotFoundError(str(item.get("filename", "?")))
                 info = probe_video(input_path)
-                stem = Path(item["filename"]).stem
-                # strip leading timestamp_ from upload name for cleaner output
-                stem = re.sub(r"^\d{10,}_", "", stem)
+                stem = clean_output_stem(item["filename"])
                 merged = {**opts, **(item.get("opts") or {})}
                 container = merged.get("container", "mp4")
                 ts = int(time.time() * 1000)
@@ -1679,7 +1999,21 @@ def run_job(job_id: str, items: list[dict], opts: dict) -> None:
                 summary = process_clip(job_id, input_path, output_path,
                                         segments, merged, info, temp_dir,
                                         on_progress)
+                # Rename to a human name now that the real size is known.
+                try:
+                    final = _unique_output_path(
+                        human_output_name(stem, total_kept, output_path))
+                    if final != output_path:
+                        output_path.replace(final)
+                        output_path = final
+                except OSError as e:
+                    log.warning("[%s] could not rename output: %s", job_id, e)
                 job_append_output(job_id, output_path.name)
+                caption = str(item.get("caption") or "").strip()
+                if caption:
+                    with JOBS_LOCK:
+                        if job_id in JOBS:
+                            JOBS[job_id].setdefault("captions", {})[output_path.name] = caption[:1000]
                 with JOBS_LOCK:
                     if job_id in JOBS:
                         JOBS[job_id].setdefault("summaries", []).append(summary)
@@ -1814,6 +2148,7 @@ def safe_inside(base: Path, filename: str) -> Path | None:
 DEFAULT_BOOL_KEYS = {
     "stretch", "frameAccurateCut", "twoPass", "tenBit", "lowBitrateDenoise",
     "hwaccelDecode", "hdrToneMap", "normalizeAudio", "autoRetryOnDiscordReject",
+    "updateCheck",
 }
 
 
@@ -1845,13 +2180,13 @@ def _coerce_config_value(key, value):
         if not 1 <= v <= 8:
             return None, "maxConcurrentJobs must be between 1 and 8"
         return v, None
-    if key == "cleanupDays":
+    if key in ("cleanupDays", "retainUploadsDays"):
         try:
             v = int(value)
         except (TypeError, ValueError):
-            return None, "cleanupDays must be an integer"
+            return None, f"{key} must be an integer"
         if v < 0 or v > 3650:
-            return None, "cleanupDays must be between 0 and 3650"
+            return None, f"{key} must be between 0 and 3650"
         return v, None
     if key == "fpsCustom":
         try:
@@ -1935,9 +2270,17 @@ def _coerce_config_value(key, value):
             return value, None
         return None, "audioCodec must be aac/opus"
     if key == "encoderQualityMode":
-        if value in ("auto", "hardware_always", "software_always"):
+        # "hardware_always" is a legacy value: accepted, normalized on read, and
+        # never written back (the UI exposes auto/software_always only).
+        if value == "hardware_always":
+            return "auto", None
+        if value in ("auto", "software_always"):
             return value, None
-        return None, "encoderQualityMode must be auto/hardware_always/software_always"
+        return None, "encoderQualityMode must be auto/software_always"
+    if key == "frameAccurateCutMode":
+        if value in ("auto", "always", "never"):
+            return value, None
+        return None, "frameAccurateCutMode must be auto/always/never"
     if key == "encodeSpeed":
         if value in SPEED_LEVELS:
             return value, None
@@ -1968,49 +2311,201 @@ def _coerce_config_value(key, value):
 
 def coerce_config_values(new):
     """Validate/coerce a dict of config values (or per-clip opts). Unknown keys
-    are silently dropped (same behaviour as before); known keys with bad
-    values yield an error message. Returns (cfg, error|None)."""
+    are silently dropped (same behaviour as before); known keys with bad values
+    are dropped and reported. Returns (cleaned, errors: list[str]) - a single
+    bad value must never throw away the rest of a valid config."""
     cleaned = {}
+    errors: list[str] = []
     for k, v in (new or {}).items():
         if k not in DEFAULT_CONFIG:
             continue
         pv, err = _coerce_config_value(k, v)
         if err:
-            return None, err
+            errors.append(err)
+            continue
         cleaned[k] = pv
-    return cleaned, None
+    return cleaned, errors
 
 
 # ---------- routes ----------
 @app.route("/")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", api_token=API_TOKEN,
+                           app_version=APP_VERSION)
+
+
+def _upload_filename(raw_name: str) -> str | None:
+    """Timestamp + short random suffix, kept BEFORE the extension so the input
+    container is still detected from the real suffix. Two files uploaded in the
+    same millisecond must not collide."""
+    safe_name = secure_filename(raw_name or "")
+    if not safe_name:
+        return None
+    ext = Path(safe_name).suffix.lower()
+    stem = Path(safe_name).stem
+    return f"{int(time.time() * 1000)}_{stem}_{secrets.token_hex(3)}{ext}"
+
+
+def _store_request_body(path: Path) -> None:
+    """Stream the raw request body straight to `path` in 1 MB chunks. One disk
+    write instead of Werkzeug's spool-then-copy, and a dropped connection never
+    leaves a partial file behind."""
+    try:
+        with open(path, "wb") as out:
+            while True:
+                chunk = request.stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+            out.flush()
+    except Exception:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+        raise
+
+
+def _has_room_for(need: int) -> bool:
+    if need <= 0:
+        return True
+    try:
+        return shutil.disk_usage(UPLOAD_DIR).free >= int(need * 1.05)
+    except OSError:
+        return True
+
+
+def _ffmpeg_missing_response():
+    return jsonify({
+        "error": "ffmpeg_missing",
+        "detail": "FFmpeg was not found. Install it, then use Detect in the "
+                  "setup card or set the FFmpeg path in Settings.",
+    }), 503
 
 
 @app.post("/api/upload")
 def api_upload():
-    if "file" not in request.files:
-        return jsonify({"error": "no file"}), 400
-    f = request.files["file"]
-    if not f.filename:
-        return jsonify({"error": "empty filename"}), 400
-    safe_name = secure_filename(f.filename)
-    if not safe_name:
-        return jsonify({"error": "invalid filename"}), 400
-    # timestamp + short random suffix (kept BEFORE the extension so the input
-    # container is still detected from the real suffix): two files uploaded in
-    # the same millisecond must not collide on the same path.
-    ext = Path(safe_name).suffix.lower()
-    stem = Path(safe_name).stem
-    safe = f"{int(time.time() * 1000)}_{stem}_{secrets.token_hex(3)}{ext}"
-    path = UPLOAD_DIR / safe
-    f.save(path)
+    # Without FFmpeg an upload can never be probed or encoded - say why.
+    if not ffmpeg_status()["ok"]:
+        return _ffmpeg_missing_response()
+
+    if request.mimetype == "application/octet-stream":
+        # Streaming path (the UI uses this): the filename travels in a header so
+        # the body can be written once, untouched.
+        raw = (request.headers.get("X-Filename")
+               or request.args.get("filename") or "")
+        name = _upload_filename(raw)
+        if not name:
+            return jsonify({"error": "invalid filename"}), 400
+        path = UPLOAD_DIR / name
+        need = int(request.content_length or 0)
+        if not _has_room_for(need):
+            return jsonify({"error": "not enough free disk space on the "
+                                      "uploads volume"}), 507
+        try:
+            _store_request_body(path)
+        except Exception as e:
+            return jsonify({"error": f"upload failed: {e}"}), 400
+    else:
+        if "file" not in request.files:
+            return jsonify({"error": "no file"}), 400
+        f = request.files["file"]
+        if not f.filename:
+            return jsonify({"error": "empty filename"}), 400
+        name = _upload_filename(f.filename)
+        if not name:
+            return jsonify({"error": "invalid filename"}), 400
+        path = UPLOAD_DIR / name
+        if not _has_room_for(int(request.content_length or 0)):
+            return jsonify({"error": "not enough free disk space on the "
+                                      "uploads volume"}), 507
+        f.save(path)
+
     try:
         info = probe_video(path)
     except Exception as e:
         path.unlink(missing_ok=True)
+        if not ffmpeg_status(force=True)["ok"]:
+            return _ffmpeg_missing_response()
         return jsonify({"error": f"probe failed: {e}"}), 400
-    return jsonify({"filename": safe, "info": info})
+    return jsonify({"filename": name, "info": info})
+
+
+@app.post("/api/predict")
+def api_predict():
+    """Read-only mode/size prediction for the editor. Uses the same config
+    stitching and decision engine as /api/process - the UI never guesses."""
+    if not request.is_json:
+        return jsonify({"error": "expected JSON body"}), 400
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "expected a JSON object"}), 400
+    items = data.get("items") or []
+    if not isinstance(items, list) or not items:
+        return jsonify({"error": "no items"}), 400
+
+    cfg, _ = loaded_config()
+    try:
+        base = build_job_opts(cfg, data.get("opts"))
+    except ValueError as e:
+        return jsonify({"error": f"invalid opts: {e}"}), 400
+
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            return jsonify({"error": "each item must be an object"}), 400
+        fname = str(it.get("filename") or "")
+        path = safe_inside(UPLOAD_DIR, fname)
+        if not path or not path.is_file():
+            return jsonify({"error": f"{fname or '?'}: upload not found"}), 404
+        try:
+            info = probe_video(path)
+        except Exception as e:
+            return jsonify({"error": f"{fname}: probe failed: {e}"}), 400
+        try:
+            segments = normalize_segments(it)
+        except (KeyError, TypeError, ValueError) as e:
+            return jsonify({"error": f"{fname}: invalid segments ({e})"}), 400
+        merged = dict(base)
+        item_opts = it.get("opts")
+        if item_opts is not None:
+            cleaned, errors = coerce_config_values(item_opts)
+            if errors:
+                return jsonify({"error": f"{fname}: invalid opts: "
+                                         + "; ".join(errors)}), 400
+            merged.update(cleaned)
+        mode, reason, extra = decide_mode(path, info, merged, segments)
+        target_mb = float(merged.get("targetSizeMb", 0) or 0)
+        predicted = extra.get("predicted_mb")
+        if mode == "PASSTHROUGH":
+            predicted = info["size"] / MB
+        elif mode == "FULL_ENCODE" and target_mb > 0:
+            predicted = target_mb          # the encode is aimed at the cap
+        fits = (predicted <= target_mb) if (predicted is not None and target_mb > 0) else None
+        out.append({
+            "filename": fname,
+            "mode": mode,
+            "reason": reason,
+            "predicted_mb": round(float(predicted), 2) if predicted is not None else None,
+            "target_mb": target_mb,
+            "fits": fits,
+            "keyframe_offset_s": round(
+                float(extra.get("keyframe_offset_s") or 0.0), 3),
+        })
+    return jsonify({"items": out})
+
+
+@app.get("/api/keyframes/<path:filename>")
+def api_keyframes(filename):
+    """Keyframe timestamps for an upload - the UI's cut-precision warning."""
+    path = safe_inside(UPLOAD_DIR, filename)
+    if not path or not path.is_file():
+        return jsonify({"error": "upload not found"}), 404
+    try:
+        info = probe_video(path)
+    except Exception as e:
+        return jsonify({"error": f"probe failed: {e}"}), 400
+    return jsonify({"filename": filename,
+                    "duration": info.get("duration", 0),
+                    "keyframes": probe_keyframes(path)})
 
 
 @app.get("/api/preview/<path:filename>")
@@ -2026,15 +2521,92 @@ def api_output(filename):
 
 @app.get("/api/outputs")
 def api_outputs():
+    """Output listing. `?limit=` switches to the paged envelope the drawer uses;
+    without it the legacy bare array is returned for one release."""
+    q = (request.args.get("q") or "").strip().lower()
+    sort = request.args.get("sort") or "newest"
+    meta = load_output_meta()
     files = []
-    for p in sorted(OUTPUT_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
-        if p.is_file():
-            files.append({
-                "filename": p.name,
-                "size": p.stat().st_size,
-                "mtime": p.stat().st_mtime,
-            })
-    return jsonify(files)
+    for p in OUTPUT_DIR.iterdir():
+        if not p.is_file() or p.name.startswith("."):
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        entry = meta.get(p.name, {})
+        display = str(entry.get("display_name") or "")
+        caption = str(entry.get("caption") or "")
+        label = display or p.name
+        if q and q not in p.name.lower() and q not in label.lower() and q not in caption.lower():
+            continue
+        files.append({
+            "filename": p.name,
+            "size": st.st_size,
+            "mtime": st.st_mtime,
+            "display_name": label,
+            "caption": caption,
+            "renamed": bool(display),
+        })
+    if sort == "oldest":
+        files.sort(key=lambda f: f["mtime"])
+    elif sort == "name":
+        files.sort(key=lambda f: f["display_name"].lower())
+    elif sort == "size":
+        files.sort(key=lambda f: f["size"], reverse=True)
+    else:
+        files.sort(key=lambda f: f["mtime"], reverse=True)
+
+    if "limit" not in request.args:
+        return jsonify(files)
+    try:
+        limit = max(1, min(200, int(request.args.get("limit", 50))))
+    except (TypeError, ValueError):
+        limit = 50
+    try:
+        offset = max(0, int(request.args.get("offset", 0)))
+    except (TypeError, ValueError):
+        offset = 0
+    return jsonify({"items": files[offset:offset + limit], "total": len(files),
+                    "offset": offset, "limit": limit})
+
+
+@app.patch("/api/output/<path:filename>/meta")
+def api_output_meta(filename):
+    """Set a human display name and/or caption for an output. Cosmetic only -
+    the on-disk filename is never changed, so existing links keep working."""
+    path = safe_inside(OUTPUT_DIR, filename)
+    if not path or not path.is_file():
+        return jsonify({"error": "not found"}), 404
+    if not request.is_json:
+        return jsonify({"error": "expected JSON body"}), 400
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "expected a JSON object"}), 400
+    meta = load_output_meta()
+    entry = dict(meta.get(path.name, {}))
+    if "display_name" in body:
+        name = str(body.get("display_name") or "").strip()
+        if len(name) > 120:
+            return jsonify({"error": "display_name too long (max 120)"}), 400
+        if name:
+            entry["display_name"] = name
+        else:
+            entry.pop("display_name", None)
+    if "caption" in body:
+        caption = str(body.get("caption") or "").strip()
+        if len(caption) > 1000:
+            return jsonify({"error": "caption too long (max 1000)"}), 400
+        if caption:
+            entry["caption"] = caption
+        else:
+            entry.pop("caption", None)
+    if entry:
+        meta[path.name] = entry
+    else:
+        meta.pop(path.name, None)
+    save_output_meta(meta)
+    return jsonify({"ok": True, "filename": path.name})
 
 
 @app.delete("/api/output/<path:filename>")
@@ -2043,6 +2615,9 @@ def api_delete_output(filename):
     if not p or not p.is_file():
         return jsonify({"error": "not found"}), 404
     p.unlink()
+    meta = load_output_meta()
+    if meta.pop(p.name, None) is not None:
+        save_output_meta(meta)
     return jsonify({"ok": True})
 
 
@@ -2051,6 +2626,23 @@ def api_delete_all_outputs():
     deleted = 0
     errors = []
     for p in OUTPUT_DIR.iterdir():
+        if not p.is_file():
+            continue
+        try:
+            p.unlink()
+            deleted += 1
+        except Exception as e:
+            errors.append(f"{p.name}: {e}")
+    if deleted:
+        save_output_meta({})
+    return jsonify({"ok": True, "deleted": deleted, "errors": errors})
+
+
+@app.delete("/api/uploads")
+def api_delete_all_uploads():
+    """Manual cleanup of retained source uploads (F3)."""
+    deleted, errors = 0, []
+    for p in UPLOAD_DIR.iterdir():
         if not p.is_file():
             continue
         try:
@@ -2070,41 +2662,33 @@ def api_delete_upload(filename):
     return jsonify({"ok": True})
 
 
-@app.post("/api/process")
-def api_process():
-    if not request.is_json:
-        return jsonify({"error": "expected JSON body"}), 400
-    data = request.get_json(force=True, silent=True)
-    if not isinstance(data, dict):
-        return jsonify({"error": "expected a JSON object"}), 400
-    items = data.get("items") or []
-    if not isinstance(items, list) or not items:
-        return jsonify({"error": "no items"}), 400
-    if not all(isinstance(it, dict) for it in items):
-        return jsonify({"error": "each item must be an object"}), 400
+def loaded_config() -> tuple[dict, list[str]]:
+    """The stored config with invalid keys reported and per-key defaults applied.
+    Never discards a valid key because another one was bad."""
+    coerced, errors = coerce_config_values(load_config())
+    return ({**DEFAULT_CONFIG, **coerced} if coerced else DEFAULT_CONFIG.copy(),
+            errors)
 
-    cfg = load_config()
-    # config.json may contain hand-edited/stale values - coerce it defensively
-    # so this endpoint cannot crash on the stored config
-    coerced, _err = coerce_config_values(cfg)
-    if coerced:
-        cfg = coerced
-    else:
-        cfg = DEFAULT_CONFIG.copy()
-    # A stored size preset supplies the default budget. Explicit job options can override it.
+
+def build_job_opts(cfg: dict, data_opts: dict | None = None) -> dict:
+    """The single source of truth for a job's options: the stored config (with
+    the size preset applied), then explicit per-job overrides. `/api/process`
+    and `/api/predict` both build options here so they can never disagree."""
     target_mb = float(cfg.get("targetSizeMb", 0) or 0)
     tier = cfg.get("discordTier", "free")
     if tier in DISCORD_TIERS:
         target_mb = DISCORD_TIERS[tier]
-
     opts = {
         "codec": cfg.get("codec", "h264"),
         "hardware": cfg.get("hardware", "auto"),
         "container": cfg.get("container", "mp4"),
         "targetSizeMb": target_mb,
-        "vibrance": float(cfg.get("vibrance", 1.0)),
+        "vibrance": float(cfg.get("vibrance", 1.0) or 1.0),
         "stretch": bool(cfg.get("stretch", False)),
-        "frameAccurateCut": bool(cfg.get("frameAccurateCut", False)),
+        # Global exactness is expressed by frameAccurateCutMode. The boolean is
+        # a per-clip override only ("Make exact"), never inherited from config.
+        "frameAccurateCut": False,
+        "frameAccurateCutMode": cfg.get("frameAccurateCutMode", "auto"),
         "outputHeight": cfg.get("outputHeight", "auto"),
         "encoderQualityMode": cfg.get("encoderQualityMode", "auto"),
         "encodeSpeed": cfg.get("encodeSpeed", "quality"),
@@ -2121,14 +2705,40 @@ def api_process():
         "denoiseStrength": cfg.get("denoiseStrength", "light"),
         "crfMaxrateMultiplier": float(cfg.get("crfMaxrateMultiplier", 2.0) or 2.0),
         "volumeBoost": cfg.get("volumeBoost", "none"),
+        "discordTier": tier,
     }
-    if "opts" in data and data["opts"] is not None:
-        if not isinstance(data["opts"], dict):
-            return jsonify({"error": "opts must be an object"}), 400
-        client_opts, err = coerce_config_values(data["opts"])
-        if err:
-            return jsonify({"error": f"invalid opts: {err}"}), 400
-        opts.update(client_opts)
+    if data_opts is not None:
+        if not isinstance(data_opts, dict):
+            raise ValueError("opts must be an object")
+        cleaned, errors = coerce_config_values(data_opts)
+        if errors:
+            raise ValueError("; ".join(errors))
+        opts.update(cleaned)
+    return opts
+
+
+@app.post("/api/process")
+def api_process():
+    if not request.is_json:
+        return jsonify({"error": "expected JSON body"}), 400
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "expected a JSON object"}), 400
+    items = data.get("items") or []
+    if not isinstance(items, list) or not items:
+        return jsonify({"error": "no items"}), 400
+    if not all(isinstance(it, dict) for it in items):
+        return jsonify({"error": "each item must be an object"}), 400
+
+    cfg, cfg_errors = loaded_config()
+    if cfg_errors:
+        log.warning("config has invalid values - using defaults for those keys: %s",
+                    "; ".join(cfg_errors))
+    try:
+        opts = build_job_opts(cfg, data.get("opts"))
+    except ValueError as e:
+        return jsonify({"error": f"invalid opts: {e}"}), 400
+    tier = opts.get("discordTier", "free")
     # per-item opts are merged in run_job - validate them up front so a
     # malformed value rejects the whole submit instead of failing one file.
     for it in items:
@@ -2137,9 +2747,10 @@ def api_process():
             continue
         if not isinstance(ist, dict):
             return jsonify({"error": f"{it.get('filename','?')}: invalid opts"}), 400
-        opts_ok, err = coerce_config_values(ist)
-        if err:
-            return jsonify({"error": f"{it.get('filename','?')}: invalid opts: {err}"}), 400
+        opts_ok, errs = coerce_config_values(ist)
+        if errs:
+            return jsonify({"error": f"{it.get('filename','?')}: invalid opts: "
+                                     + "; ".join(errs)}), 400
         it["opts"] = opts_ok
 
     # duplicate detection - a double-submit of the identical job within 5s
@@ -2186,8 +2797,19 @@ def api_process():
 
 
 def _job_view(j: dict) -> dict:
-    """JSON-safe copy of a job dict (drop the Popen handle and verbose log)."""
-    return {k: v for k, v in j.items() if k not in ("proc", "log")}
+    """JSON-safe copy of a job dict (drop the Popen handle, verbose log and the
+    raw item list - re-editing goes through /api/job/<id>/reopen)."""
+    return {k: v for k, v in j.items() if k not in ("proc", "log", "items")}
+
+
+@app.get("/api/jobs")
+def api_jobs():
+    """All tracked jobs, newest first. Lets a reloaded page see jobs that were
+    restored from a previous session instead of silently dropping them."""
+    with JOBS_LOCK:
+        rows = [{"id": jid, **_job_view(j)} for jid, j in JOBS.items()]
+    rows.sort(key=lambda j: j.get("created", 0), reverse=True)
+    return jsonify({"jobs": rows[:JOBS_CAP]})
 
 
 @app.get("/api/job/<job_id>")
@@ -2196,7 +2818,32 @@ def api_job(job_id):
         j = JOBS.get(job_id)
         if not j:
             return jsonify({"error": "unknown job"}), 404
-        return jsonify(_job_view(j))
+        return jsonify({"id": job_id, **_job_view(j)})
+
+
+@app.post("/api/job/<job_id>/reopen")
+def api_job_reopen(job_id):
+    """Return the original items so the client can re-edit a finished job.
+    Uploads are retained (F3); if they are gone the caller gets a clear 409."""
+    with JOBS_LOCK:
+        j = JOBS.get(job_id)
+        if not j:
+            return jsonify({"error": "unknown job"}), 404
+        items = [dict(it) for it in j.get("items", [])]
+    available = []
+    for it in items:
+        p = safe_inside(UPLOAD_DIR, str(it.get("filename", "")))
+        if not p or not p.is_file():
+            continue
+        entry = dict(it)
+        try:
+            entry["info"] = probe_video(p)
+        except Exception:
+            entry["info"] = None
+        available.append(entry)
+    if not available:
+        return jsonify({"error": "the source uploads for this job are gone"}), 409
+    return jsonify({"items": available})
 
 
 @app.post("/api/job/<job_id>/cancel")
@@ -2233,6 +2880,20 @@ def api_job_log(job_id):
     return jsonify({"job_id": job_id, "log": "".join(lines)})
 
 
+_SINGLE_FLIGHT: dict[str, threading.Lock] = {}
+_SINGLE_FLIGHT_GUARD = threading.Lock()
+
+
+@contextlib.contextmanager
+def _single_flight(key: str):
+    """Serialise work for one cache key: the second caller waits for the first
+    result instead of launching a duplicate ffmpeg job."""
+    with _SINGLE_FLIGHT_GUARD:
+        lock = _SINGLE_FLIGHT.setdefault(key, threading.Lock())
+    with lock:
+        yield
+
+
 def _thumbnail_for(src: Path) -> Path | None:
     """Extract (and cache) a single JPG frame from a video. Cache key includes
     mtime + size so a regenerated output gets a fresh thumbnail."""
@@ -2241,23 +2902,26 @@ def _thumbnail_for(src: Path) -> Path | None:
     out = THUMB_DIR / f"{src.stem}_{int(st.st_mtime * 1000)}_{st.st_size}.jpg"
     if out.exists() and out.stat().st_size > 0:
         return out
-    tmp = out.with_suffix(".tmp.jpg")  # keep .jpg so ffmpeg can detect the format
-    ffmpeg, _ = get_bins()
-    for seek in ("1", "0"):  # 1s in; fall back to frame 0 for very short clips
-        tmp.unlink(missing_ok=True)  # clear any partial file from the previous attempt
-        cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-               "-ss", seek, "-i", str(src), "-frames:v", "1",
-               "-vf", "scale=320:-2", str(tmp)]
-        try:
-            r = subprocess.run(cmd, capture_output=True, timeout=30)
-        except Exception:
-            tmp.unlink(missing_ok=True)
-            return None
-        if r.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
-            os.replace(tmp, out)  # rename atomically - readers never see a partial
+    with _single_flight(f"thumb:{out.name}"):
+        if out.exists() and out.stat().st_size > 0:
             return out
-        tmp.unlink(missing_ok=True)  # don't serve a partial/empty thumbnail
-    return None
+        tmp = out.with_suffix(".tmp.jpg")  # keep .jpg so ffmpeg can detect the format
+        ffmpeg, _ = get_bins()
+        for seek in ("1", "0"):  # 1s in; fall back to frame 0 for very short clips
+            tmp.unlink(missing_ok=True)  # clear any partial file from the previous attempt
+            cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                   "-ss", seek, "-i", str(src), "-frames:v", "1",
+                   "-vf", "scale=320:-2", str(tmp)]
+            try:
+                r = subprocess.run(cmd, capture_output=True, timeout=30)
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                return None
+            if r.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
+                os.replace(tmp, out)  # rename atomically - readers never see a partial
+                return out
+            tmp.unlink(missing_ok=True)  # don't serve a partial/empty thumbnail
+        return None
 
 
 @app.get("/api/job/<job_id>/thumbnail")
@@ -2281,36 +2945,47 @@ def api_job_thumbnail(job_id):
 
 
 def _filmstrip_for(src: Path) -> Path | None:
-    """Build (and cache) a horizontal sprite of ~15 frames sampled evenly across
-    the clip. Used as the timeline background in the editor. Cache key includes
-    mtime + size like _thumbnail_for so a replaced upload regenerates."""
+    """Build (and cache) a horizontal sprite of 15 frames sampled evenly across
+    the clip. Each input seeks to its own timestamp, so only ~15 frames are
+    decoded instead of the whole file (the old `fps` filter decoded everything,
+    blocking a Flask worker for a long time on 1440p recordings). Single-flight:
+    concurrent requests for the same file wait instead of spawning ffmpeg twice."""
     st = src.stat()
     out = THUMB_DIR / f"strip_{src.stem}_{int(st.st_mtime * 1000)}_{st.st_size}.jpg"
     if out.exists() and out.stat().st_size > 0:
         return out
-    tmp = out.with_suffix(".tmp.jpg")  # keep .jpg so ffmpeg can detect the format
-    try:
-        info = probe_video(src)
-        duration = max(0.1, info["duration"])
-    except Exception:
+    with _single_flight(f"strip:{out.name}"):
+        if out.exists() and out.stat().st_size > 0:
+            return out
+        try:
+            info = probe_video(src)
+            duration = max(0.1, info["duration"])
+        except Exception:
+            return None
+        n = 15
+        ffmpeg, _ = get_bins()
+        tmp = out.with_suffix(".tmp.jpg")
+        times = [duration * i / n for i in range(n)]
+        cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+        for t in times:
+            cmd += ["-ss", f"{t:.3f}", "-i", str(src)]
+        flt = [f"[{i}:v]scale=160:-2,setsar=1,setpts=PTS-STARTPTS[v{i}]"
+               for i in range(n)]
+        flt.append("".join(f"[v{i}]" for i in range(n)) +
+                   f"hstack=inputs={n}[out]")
+        cmd += ["-filter_complex", ";".join(flt), "-map", "[out]",
+                "-frames:v", "1", str(tmp)]
+        tmp.unlink(missing_ok=True)
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=60)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            return None
+        if r.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
+            os.replace(tmp, out)
+            return out
         tmp.unlink(missing_ok=True)
         return None
-    n = 15
-    ffmpeg, _ = get_bins()
-    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
-           "-vf", f"fps={n}/{duration:.3f},scale=160:-1,tile={n}x1",
-           "-frames:v", "1", str(tmp)]
-    tmp.unlink(missing_ok=True)
-    try:
-        r = subprocess.run(cmd, capture_output=True, timeout=90)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        return None
-    if r.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
-        os.replace(tmp, out)
-        return out
-    tmp.unlink(missing_ok=True)
-    return None
 
 
 @app.get("/api/filmstrip/<path:filename>")
@@ -2358,8 +3033,10 @@ def api_output_thumb(filename):
 
 @app.get("/api/capabilities")
 def api_capabilities():
-    """Encoders this ffmpeg build supports - the UI grays out the rest."""
-    return jsonify(AVAILABLE_ENCODERS)
+    """Encoders this ffmpeg build supports - the UI grays out the rest.
+    `status` is `pending` until the background probe finishes (see O2)."""
+    return jsonify({"status": ENCODER_PROBE_STATE["status"],
+                    "encoders": dict(AVAILABLE_ENCODERS)})
 
 
 # ---------- discord ----------
@@ -2469,9 +3146,84 @@ def _discord_upload(path: Path, filename: str, content: str,
                              data=form, files=files, timeout=300)
 
 
+def _retry_after_seconds(resp) -> float:
+    raw = resp.headers.get("Retry-After") or resp.headers.get("X-RateLimit-Reset-After")
+    try:
+        return max(0.5, min(20.0, float(raw)))
+    except (TypeError, ValueError):
+        return 2.0
+
+
+def _discord_upload_with_retry(path: Path, filename: str, content: str,
+                               mode: str, cfg: dict, data: dict,
+                               max_attempts: int = 3):
+    """Upload with Discord-aware backoff: honour Retry-After on 429 and retry
+    transient 5xx. Returns the last response (success or final failure)."""
+    last = None
+    for attempt in range(max_attempts):
+        r = _discord_upload(path, filename, content, mode, cfg, data)
+        last = r
+        if r.status_code != 429 and not (500 <= r.status_code < 600):
+            return r
+        if attempt == max_attempts - 1:
+            break
+        wait = _retry_after_seconds(r) if r.status_code == 429 else 2.0 * (attempt + 1)
+        wait *= 0.85 + random.random() * 0.3       # jitter, so two files don't sync
+        log.info("discord %s for %s - retrying in %.1fs (attempt %d/%d)",
+                 r.status_code, filename, wait, attempt + 2, max_attempts)
+        time.sleep(wait)
+    return last
+
+
+@app.post("/api/discord/batch")
+def api_discord_batch():
+    """Send several outputs, returning one result per file so the UI can render
+    per-file state without guessing which upload failed."""
+    if not request.is_json:
+        return jsonify({"error": "expected JSON body"}), 400
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "expected a JSON object"}), 400
+    filenames = data.get("filenames") or []
+    if not isinstance(filenames, list) or not filenames:
+        return jsonify({"error": "no filenames"}), 400
+    cfg = load_config()
+    content = str(data.get("content") or "")
+    mode = data.get("mode") or cfg.get("discordMode", "webhook")
+    results = []
+    for fn in filenames[:50]:
+        entry = {"filename": str(fn), "ok": False, "error": None}
+        path = safe_inside(OUTPUT_DIR, str(fn))
+        if not path or not path.is_file():
+            entry["error"] = "file not found"
+            results.append(entry)
+            continue
+        try:
+            r = _discord_upload_with_retry(path, path.name, content, mode, cfg, data)
+        except ValueError as e:
+            entry["error"] = str(e)
+            results.append(entry)
+            continue
+        except Exception as e:
+            entry["error"] = f"upload failed: {e}"
+            results.append(entry)
+            continue
+        entry["status"] = r.status_code
+        if r.status_code >= 300:
+            entry["error"] = _discord_error_message(r)
+        else:
+            entry["ok"] = True
+        results.append(entry)
+    return jsonify({"results": results})
+
+
 @app.post("/api/discord")
 def api_discord():
-    data = request.get_json(force=True)
+    if not request.is_json:
+        return jsonify({"error": "expected JSON body"}), 400
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "expected a JSON object"}), 400
     cfg = load_config()
     filename = data.get("filename")
     content = data.get("content", "")
@@ -2484,7 +3236,7 @@ def api_discord():
 
     mode = data.get("mode") or cfg.get("discordMode", "webhook")
     try:
-        r = _discord_upload(path, filename, content, mode, cfg, data)
+        r = _discord_upload_with_retry(path, filename, content, mode, cfg, data)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
@@ -2497,7 +3249,8 @@ def api_discord():
             tighter = cur_mb * 0.8
             log.info("discord size reject - auto-retry at %.1fMB target", tighter)
             retry_file = _shrink_output(path, tighter)
-            r = _discord_upload(retry_file, retry_file.name, content, mode, cfg, data)
+            r = _discord_upload_with_retry(retry_file, retry_file.name, content,
+                                           mode, cfg, data)
         except Exception as e:
             log.warning("discord auto-retry failed: %s", e)
         finally:
@@ -2532,7 +3285,7 @@ def api_get_config():
 def api_save_config():
     if not request.is_json:
         return jsonify({"error": "expected JSON body"}), 400
-    new = request.get_json(force=True, silent=True) or {}
+    new = request.get_json(silent=True) or {}
     if not isinstance(new, dict):
         return jsonify({"error": "expected a JSON object"}), 400
     cfg = load_config()
@@ -2544,150 +3297,19 @@ def api_save_config():
     # (the webhook behaves the same way)
     if str(new.get("discordWebhook") or "") and "••••••••" in str(new.get("discordWebhook")):
         new["discordWebhook"] = cfg.get("discordWebhook", "")
-    new, err = coerce_config_values(new)
-    if err:
-        return jsonify({"error": err}), 400
+    new, errors = coerce_config_values(new)
+    if errors:
+        return jsonify({"error": "invalid settings: " + "; ".join(errors),
+                        "errors": errors}), 400
     cfg.update(new)
     save_config(cfg)
     return jsonify({"ok": True})
 
 
 
-# ---------- browser token fetch ----------
-# Known browser installs (name, executable, user-data dir template). Used to let
-# the user pick a browser for the "Get token from browser" helper.
-def _zen_default_profile():
-    ini = Path(os.environ.get("APPDATA", "")) / "zen" / "profiles.ini"
-    try:
-        text = ini.read_text(encoding="utf-8", errors="replace")
-        sections = {}
-        cur = None
-        for line in text.splitlines():
-            line = line.strip()
-            if line.startswith("[") and line.endswith("]"):
-                cur = line[1:-1]
-                sections[cur] = {}
-                continue
-            if cur and "=" in line:
-                k, v = line.split("=", 1)
-                sections[cur][k.strip()] = v.strip()
-        for name, kv in sections.items():
-            if name.startswith("Profile") and kv.get("Default") == "1" and kv.get("Path"):
-                return str(ini.parent / kv["Path"])
-    except OSError:
-        pass
-    return None
-
-
-def _detect_browsers():
-    appdata = os.environ.get("APPDATA", "")
-    pf = Path("C:/Program Files")
-    candidates = [
-        ("Zen Browser", pf / "Zen Browser" / "zen.exe",
-         _zen_default_profile(), "firefox", False),
-        ("Google Chrome", pf / "Google" / "Chrome" / "Application" / "chrome.exe",
-         str(Path(appdata) / "Google" / "Chrome" / "User Data"), "chromium", True),
-        ("Microsoft Edge", pf / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-         str(Path(appdata) / "Microsoft" / "Edge" / "User Data"), "chromium", True),
-        ("Brave", pf / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
-         str(Path(appdata) / "BraveSoftware" / "Brave-Browser" / "User Data"), "chromium", True),
-    ]
-    found = []
-    for name, exe, profile, engine, supported in candidates:
-        if exe.exists():
-            found.append({"name": name, "executablePath": str(exe),
-                          "profilePath": profile, "engine": engine, "supported": supported})
-    return found
-
-
-def _strip_auth_prefix(auth: str):
-    m = re.match(r"^(Bearer|Bot)\s+(.+)$", (auth or "").strip(), re.I)
-    return (m.group(2).strip(), m.group(1).capitalize()) if m else ((auth or "").strip(), "")
-
-
-def _fetch_token_via_browser(exe_path, profile_path, engine, timeout=60):
-    """Open the browser to discord.com, capture the Authorization header it sends,
-    return (token, prefix). Raises RuntimeError with a human-readable message."""
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        raise RuntimeError("Playwright is not installed - run: pip install playwright")
-
-    captured = {"token": None, "prefix": ""}
-
-    def _route_handler(route):
-        try:
-            auth = route.request.headers.get("authorization") or route.request.headers.get("Authorization")
-            if auth:
-                token, prefix = _strip_auth_prefix(auth)
-                if token:
-                    captured["token"] = token
-                    captured["prefix"] = prefix
-        except Exception:
-            pass
-        try:
-            route.continue_()
-        except Exception:
-            pass
-
-    with sync_playwright() as p:
-        ctx = None
-        try:
-            if engine == "firefox":
-                ctx = p.firefox.launch(executable_path=exe_path, headless=False) if not profile_path else p.firefox.launch_persistent_context(
-                    user_data_dir=profile_path, executable_path=exe_path, headless=False)
-            else:
-                ctx = p.chromium.launch(executable_path=exe_path, headless=False) if not profile_path else p.chromium.launch_persistent_context(
-                    user_data_dir=profile_path, executable_path=exe_path, headless=False)
-            page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            page.route("**/*", _route_handler)
-            page.goto("https://discord.com/app", wait_until="domcontentloaded", timeout=60000)
-            waited = 0
-            while not captured["token"] and waited < timeout:
-                time.sleep(0.5)
-                waited += 0.5
-            if not captured["token"]:
-                raise RuntimeError(
-                    "No authenticated request captured. Is the browser logged in to Discord? "
-                    "Log in in the opened window, wait a moment, then try again."
-                )
-            return captured["token"], captured["prefix"]
-        finally:
-            try:
-                ctx.close()
-            except Exception:
-                pass
-
-
-@app.get("/api/browsers")
-def api_browsers():
-    return jsonify({"browsers": _detect_browsers()})
-
-
-@app.post("/api/discord-token-via-browser")
-def api_discord_token_via_browser():
-    if not request.is_json:
-        return jsonify({"error": "expected JSON body"}), 400
-    body = request.get_json(silent=True) or {}
-    exe = str(body.get("executablePath") or "").strip()
-    profile = str(body.get("profilePath") or "").strip() or None
-    engine = str(body.get("engine") or "").strip().lower()
-    if not exe or not Path(exe).exists():
-        return jsonify({"error": "invalid browser executable"}), 400
-    if "zen" in exe.lower() and "firefox" not in exe.lower():
-        # probed twice: Playwright's firefox juggler and CDP both fail against
-        # ZEN's binary. Fail fast with a clear message instead of hanging.
-        return jsonify({"error": "Automated capture isn't supported for Zen Browser (no stable CDP, Playwright can't drive it) - use Brave, Chrome or Edge, or paste the token manually."}), 400
-    if engine not in ("firefox", "chromium"):
-        engine = "firefox" if any(k in exe.lower() for k in ("zen", "firefox")) else "chromium"
-    try:
-        token, prefix = _fetch_token_via_browser(exe, profile, engine)
-    except RuntimeError as e:
-        return jsonify({"error": str(e)}), 400
-    except Exception as e:
-        return jsonify({"error": f"browser capture failed: {e}"}), 500
-    return jsonify({"ok": True, "token": token, "prefix": prefix})
-
+# Browser token capture was removed: it scraped the user's real Discord
+# session token, stored it in plaintext and violated Discord's ToS.
+# Token paste (discordMode=token) remains the supported path.
 
 
 # ---------- custom presets ----------
@@ -2700,7 +3322,7 @@ def api_get_custom_presets():
 def api_save_custom_preset():
     if not request.is_json:
         return jsonify({"error": "expected JSON body"}), 400
-    body = request.get_json(force=True, silent=True) or {}
+    body = request.get_json(silent=True) or {}
     if not isinstance(body, dict):
         return jsonify({"error": "expected a JSON object"}), 400
     name = str(body.get("name") or "").strip()
@@ -2709,9 +3331,9 @@ def api_save_custom_preset():
     values = body.get("values")
     if not isinstance(values, dict):
         return jsonify({"error": "values must be an object"}), 400
-    cleaned, err = coerce_config_values(values)
-    if err:
-        return jsonify({"error": err}), 400
+    cleaned, errors = coerce_config_values(values)
+    if errors:
+        return jsonify({"error": "; ".join(errors)}), 400
     # credentials/machine-specific paths never survive into a saved preset
     for k in PRESET_EXCLUDED:
         cleaned.pop(k, None)
@@ -2735,49 +3357,179 @@ def api_delete_custom_preset(name):
 
 @app.get("/api/health")
 def api_health():
-    ffmpeg, ffprobe = get_bins()
-    ok = True
+    """FFmpeg availability plus encoder-probe progress. The UI blocks on this:
+    without FFmpeg the app is dead, so the reason must be visible."""
+    st = ffmpeg_status(force=request.args.get("force") == "1")
+    return jsonify({
+        "ffmpeg": st["ok"],
+        "ffmpeg_path": st["path"],
+        "ffmpeg_version": st["version"],
+        "encoders": {"status": ENCODER_PROBE_STATE["status"],
+                     **AVAILABLE_ENCODERS},
+    })
+
+
+def _candidate_ffmpeg_dirs() -> list[Path]:
+    """Every plausible place ffmpeg lives on Windows, in preference order."""
+    out: list[Path] = []
+
+    def add(p) -> None:
+        if not p:
+            return
+        try:
+            path = Path(p)
+        except (TypeError, ValueError):
+            return
+        if path not in out:
+            out.append(path)
+
+    which = shutil.which("ffmpeg")
+    if which:
+        add(Path(which).parent)
+    cfg_path = str(load_config().get("ffmpegPath", "") or "")
+    if cfg_path:
+        p = Path(cfg_path)
+        add(p if p.is_absolute() else BASE_DIR / p)
+    add(BASE_DIR / "ffmpeg" / "bin")
+    add(BASE_DIR / "ffmpeg")
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        packages = Path(local) / "Microsoft" / "WinGet" / "Packages"
+        try:
+            for base in packages.glob("Gyan.FFmpeg*"):
+                for sub in base.glob("**/bin"):
+                    add(sub)
+        except OSError:
+            pass
+    add(Path("C:/ffmpeg/bin"))
+    pf = os.environ.get("ProgramFiles")
+    if pf:
+        add(Path(pf) / "ffmpeg" / "bin")
+    return out
+
+
+@app.post("/api/ffmpeg/detect")
+def api_ffmpeg_detect():
+    """Find FFmpeg installs and validate each one. The browser cannot return an
+    arbitrary folder path, so Detect + a text field is the only honest UX."""
+    ff_exe = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    probe_exe = "ffprobe.exe" if os.name == "nt" else "ffprobe"
+    candidates = []
+    for d in _candidate_ffmpeg_dirs():
+        ff = d / ff_exe
+        if not ff.is_file():
+            continue
+        valid, version = False, ""
+        try:
+            r = subprocess.run([str(ff), "-version"], capture_output=True,
+                               text=True, timeout=8)
+            valid = r.returncode == 0
+            version = ((r.stdout or "").splitlines() or [""])[0].strip()
+        except Exception:
+            valid = False
+        candidates.append({
+            "path": str(d),
+            "valid": valid and (d / probe_exe).is_file(),
+            "version": version,
+        })
+    current = get_bins()[0]
+    return jsonify({"candidates": candidates, "current": current})
+
+
+def check_for_update() -> None:
+    """One-shot GitHub Releases check (opt-out via `updateCheck`). Never raises -
+    offline machines must not see a startup delay or an error."""
+    if not load_config().get("updateCheck", True):
+        return
     try:
-        subprocess.run([ffmpeg, "-version"], capture_output=True, check=True, timeout=5)
-    except Exception:
-        ok = False
-    return jsonify({"ffmpeg": ok, "ffmpeg_path": ffmpeg})
+        r = requests.get(
+            "https://api.github.com/repos/georgelucian01/Clip_Creator_For_Discord"
+            "/releases/latest",
+            timeout=6, headers={"Accept": "application/vnd.github+json"})
+        if r.status_code != 200:
+            return
+        tag = str(r.json().get("tag_name") or "").lstrip("vV")
+        if not tag:
+            return
+        UPDATE_STATE.update({"latest": tag, "url": r.json().get("html_url"),
+                             "checked": time.time(), "error": None})
+    except Exception as e:
+        UPDATE_STATE["error"] = str(e)
+
+
+def _version_tuple(v: str) -> tuple:
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
+
+
+@app.get("/api/version")
+def api_version():
+    latest = UPDATE_STATE.get("latest")
+    newer = bool(latest and _version_tuple(latest) > _version_tuple(APP_VERSION))
+    return jsonify({"version": APP_VERSION, "latest": latest,
+                    "update_available": newer,
+                    "url": UPDATE_STATE.get("url"),
+                    "checked": UPDATE_STATE.get("checked")})
+
+
+def _prune_dir(d: Path, cutoff: float, removed: list[int]) -> None:
+    try:
+        entries = list(d.iterdir())
+    except OSError:
+        return
+    for p in entries:
+        try:
+            if p.is_file() and p.stat().st_mtime < cutoff:
+                p.unlink()
+                removed[0] += 1
+        except OSError:
+            pass
 
 
 def cleanup_old_files() -> None:
-    """Delete files in uploads/ and output/ older than cleanupDays. Conservative:
-    only plain files are removed, never directories. cleanupDays=0 disables it."""
-    days = int(load_config().get("cleanupDays", 14) or 0)
-    if days <= 0:
-        return
-    cutoff = time.time() - days * 86400
-    removed = 0
-    for d in (UPLOAD_DIR, OUTPUT_DIR, THUMB_DIR):
-        try:
-            entries = list(d.iterdir())
-        except OSError:
-            continue
-        for p in entries:
-            try:
-                if p.is_file() and p.stat().st_mtime < cutoff:
-                    p.unlink()
-                    removed += 1
-            except OSError:
-                pass
-    if removed:
-        log.info("cleanup: removed %d file(s) older than %d days", removed, days)
+    """Delete stale files. Outputs/thumbnails follow `cleanupDays`; uploads follow
+    the shorter `retainUploadsDays` (default 2, 0 = keep until manual cleanup)
+    because a retained source is only useful for a quick re-edit."""
+    cfg = load_config()
+    removed = [0]
+    out_days = int(cfg.get("cleanupDays", 14) or 0)
+    if out_days > 0:
+        cutoff = time.time() - out_days * 86400
+        for d in (OUTPUT_DIR, THUMB_DIR):
+            _prune_dir(d, cutoff, removed)
+    up_days = int(cfg.get("retainUploadsDays", 2) or 0)
+    if up_days > 0:
+        _prune_dir(UPLOAD_DIR, time.time() - up_days * 86400, removed)
+    if removed[0]:
+        log.info("cleanup: removed %d stale file(s)", removed[0])
 
 
-def startup() -> None:
-    """One-time startup work: migrate config, clean stale files, probe encoder
-    support, and re-queue any jobs left unfinished by a previous run."""
+def startup_fast() -> None:
+    """Cheap, synchronous startup: config migration, cleanup, restored jobs."""
     migrate_config_file()
     cleanup_old_files()
-    AVAILABLE_ENCODERS.update(probe_encoders())
     restore_jobs()
 
 
-startup()
+def startup_async() -> None:
+    """Start the slow work (encoder validation, update check) off the request
+    path so the server binds and answers immediately."""
+    def _run() -> None:
+        ensure_encoders_probed()
+        check_for_update()
+    threading.Thread(target=_run, daemon=True, name="startup-probe").start()
+
+
+def startup() -> None:
+    """Back-compat entry point: the fast half synchronously, the slow half in
+    the background. Called by main()/launcher, never at import time."""
+    startup_fast()
+    startup_async()
+
+
+def create_app(testing: bool = False) -> Flask:
+    if testing:
+        app.config["TESTING"] = True
+    return app
 
 
 def _preferred_port(host: str, preferred: int) -> int:
@@ -2794,10 +3546,26 @@ def _preferred_port(host: str, preferred: int) -> int:
         return s.getsockname()[1]
 
 
+def main(host: str = "127.0.0.1", preferred: int = 5000,
+         open_browser: bool = False) -> None:
+    startup()
+    port = _preferred_port(host, preferred)
+    print(f"Clip Creator running at http://{host}:{port}/ (Ctrl+C to stop)")
+    if port != preferred:
+        print(f"  (port {preferred} was in use - using port {port} instead)")
+    if open_browser:
+        import webbrowser
+        threading.Timer(1.0, lambda: webbrowser.open(f"http://{host}:{port}/")).start()
+    if FROZEN:
+        # The shipped exe must not expose the Werkzeug development server.
+        try:
+            from waitress import serve
+            serve(app, host=host, port=port, threads=8)
+            return
+        except ImportError:
+            log.warning("waitress not installed - falling back to the dev server")
+    app.run(host=host, port=port, debug=False, threaded=True, use_reloader=False)
+
+
 if __name__ == "__main__":
-    HOST, PREFERRED = "127.0.0.1", 5000
-    PORT = _preferred_port(HOST, PREFERRED)
-    print(f"Clip Creator running at http://{HOST}:{PORT}/ (Ctrl+C to stop)")
-    if PORT != PREFERRED:
-        print(f"  (port {PREFERRED} was in use - using port {PORT} instead)")
-    app.run(host=HOST, port=PORT, debug=False, threaded=True)
+    main()

@@ -1,0 +1,5 @@
+# Dev-only dependencies - never bundled into ClipCreator.exe.
+#
+# Install:  .venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+# Run:      tools\test.ps1        (creates .venv and installs this file if needed)
+pytest>=8.0

@@ -1,17 +1,26 @@
 # Clip Creator
 
-A small local video editor that runs in your browser. Cut gameplay clips into
-one or more keep-segments, recolor, stretch, compress and convert them — then
-send them straight to a Discord channel.
+**Make any gameplay clip fit Discord — trim it, compress it, post it. Local, free, no account.**
 
-Built as a Flask app; ships as a single `ClipCreator.exe` for Windows.
+Clip Creator is a small local video editor that runs in your browser. Mark the
+parts of a recording to keep, join several keep-ranges into one clip, optionally
+stretch and boost it, encode it under a size cap, and send it straight to a
+Discord channel. Nothing leaves your PC unless you send it.
+
+It is a Flask app, shipped as a single `ClipCreator.exe` for 64-bit Windows.
 
 ## Features
 
 - **Multi-segment editor** — mark several keep-ranges on a filmstrip timeline;
-  the kept parts are joined into one clip and the gaps are dropped
-- **Smart three-mode pipeline** — copies instead of re-encoding whenever it can:
-  passthrough, lossless stream-copy cut, or a full re-encode
+  the kept parts are joined and the gaps dropped
+- **Three processing modes, shown honestly** — `Passthrough · no re-encode`,
+  `Fast cut · keyframe-aligned`, `Re-encode · exact cut`. The copy paths apply
+  only when the output codec and container already match your settings, no
+  filters are needed, and the predicted result fits the cap. The AV1 presets
+  intentionally re-encode.
+- **Cut precision** — `Auto` re-encodes short cuts for an exact in-point when the
+  keyframe would start too early; `Always` / `Never` override it globally, and
+  **Make exact** overrides one clip
 - **Work queue** — upload many files, edit one at a time; **DONE** pushes each
   clip to background processing and loads the next one
 - **Stretch to 16:9** with black-bar detection for ultrawide and narrower sources
@@ -21,37 +30,49 @@ Built as a Flask app; ships as a single `ClipCreator.exe` for Windows.
   oversized exports from the source.
 - **Codec / container conversion** — H.264 / HEVC / AV1 in MP4 / MKV / WebM
 - **Hardware acceleration** — auto-detect or AMD AMF, NVIDIA NVENC, Intel QSV,
-  or CPU; the startup capability probe picks the family your machine actually
-  supports, and the pipeline falls back to the CPU equivalent for flaky encoders
+  or CPU; the startup probe validates the family your machine actually supports
+  and the pipeline falls back to the CPU equivalent for flaky encoders
 - **HDR → SDR tone mapping** and EBU R128 loudness normalization
-- **Discord upload** — webhook (recommended) *or* user-token / Bot / Bearer,
-  with an optional browser helper that captures your token (source only)
+- **Discord upload** — webhook (recommended) or a user token / Bot / Bearer token
+- **Output drawer** — search, sort, paging, thumbnails, rename, download, send
+  and delete; finished jobs keep their sources for **Edit again**
 - **Background jobs** with progress polling, cancellation and restart recovery
 
-## Quick start (.exe)
+## Install (Windows installer)
 
-1. Grab the latest **`ClipCreator.exe`** from the
-   [Releases](../../releases) page.
-2. Drop it in a folder.
-3. Download an FFmpeg build (any recent gpl/full build works) and put it
-   next to the exe so you have:
+1. Download the latest `ClipCreator-<version>-setup.exe` from the
+   [Releases](https://github.com/georgelucian01/Clip_Creator_For_Discord/releases)
+   page.
+2. Run it. The install is per-user — no admin prompt — into
+   `%LOCALAPPDATA%\ClipCreator`.
+3. It creates a Start Menu shortcut (and an optional desktop icon), then launches
+   `ClipCreator.exe`.
+4. A console window stays open while the server runs. Your browser opens at
+   `http://127.0.0.1:5000`; close the console window to stop the server.
 
-   ```
-   YourFolder/
-   ├── ClipCreator.exe
-   └── ffmpeg/
-       └── bin/
-           ├── ffmpeg.exe
-           └── ffprobe.exe
-   ```
+If the release was built with FFmpeg (see [Bundled FFmpeg](#bundled-ffmpeg)), the
+installer offers it as a checked component and places it in
+`ClipCreator\ffmpeg\`. Uncheck it only if you already have FFmpeg.
 
-   I use [gyan.dev's "release full" build](https://www.gyan.dev/ffmpeg/builds/).
+`uploads/`, `output/`, `config.json`, `output_meta.json`, `jobs_state.json` and
+`encoder_cache.json` are created in that folder on first run. Uninstalling
+removes the program, not your clips or settings.
 
-4. Double-click `ClipCreator.exe`. A console window opens, the server
-   starts, and your browser opens to `http://127.0.0.1:5000`.
+### Portable .exe
 
-`uploads/`, `output/` and `config.json` are created next to the exe on
-first run.
+Prefer no installer? Put `ClipCreator.exe` in a folder, put an FFmpeg build in
+`ffmpeg\bin\` next to it, and run it. The data files are created next to the exe
+instead of in `%LOCALAPPDATA%`.
+
+### Updates
+
+Clip Creator makes one request to the GitHub Releases API at startup and reports
+whether a newer version exists (`GET /api/version`). It uploads nothing about your
+clips, and you can turn it off with **Check for updates on startup** in Settings.
+
+Installing a newer version is a normal installer run: same location, same AppId,
+and your settings, uploads and output stay in place. This version has no
+background self-update.
 
 ## Run from source
 
@@ -61,16 +82,13 @@ cd Clip_Creator_For_Discord
 .\start.bat
 ```
 
-`start.bat` creates a `.venv` folder next to the project on first run and
-installs `requirements.txt` into it. It then starts the server and opens
-http://127.0.0.1:5000 once the server is ready. Later runs skip the install
+`start.bat` creates a `.venv` next to the project on first run and installs
+`requirements.txt` into it. It then starts the server and opens
+`http://127.0.0.1:5000` once the server is ready. Later runs skip the install
 unless `requirements.txt` changed. Close the window to stop the server.
 
-The system Python 3 is used only to create `.venv`. If Python is missing,
-`start.bat` says where to get it.
-
-Optional: `.venv\Scripts\pip install playwright` enables the **Get token via
-browser** helper (see [Configure Discord](#configure-discord)).
+The system Python 3 is used only to create `.venv`; CI uses Python 3.12. If Python
+is missing, `start.bat` says where to get it.
 
 You still need an FFmpeg build in `ffmpeg/bin/` (or set the path in
 **Settings → FFmpeg path**).
@@ -82,28 +100,89 @@ You still need an FFmpeg build in `ffmpeg/bin/` (or set the path in
 .venv\Scripts\pyinstaller clip_creator.spec --clean --noconfirm
 ```
 
-Output: `dist/ClipCreator.exe` (~15 MB, console attached). The spec excludes
-Playwright, so the browser-token helper is not in the exe.
+Output: `dist/ClipCreator.exe` (single file, console attached). The spec bundles
+`templates/`, `static/` and `waitress`, and excludes FFmpeg — ship that as a
+sibling folder.
 
-The spec file bundles `templates/` and `static/` but **not** FFmpeg —
-ship that as a sibling folder.
+### Build the installer
+
+The Inno Setup 6 script is [installer/clipcreator.iss](installer/clipcreator.iss):
+
+```cmd
+iscc installer\clipcreator.iss
+```
+
+Output: `dist/installer/ClipCreator-<version>-setup.exe`. Pass a version with
+`iscc /DMyAppVersion=5.3.0 installer\clipcreator.iss`; otherwise the version in
+the script is used.
+
+If a repo-level `ffmpeg\` folder exists when the installer is compiled, the
+installer offers to copy it into the install folder as a checked component. Put
+the licence files that came with that FFmpeg build inside the folder — they are
+copied along with the binaries.
+
+## Bundled FFmpeg
+
+FFmpeg is a separate program, not part of the `.exe`. A release can ship a GPL
+FFmpeg build next to it:
+
+```
+ClipCreator/
+├── ClipCreator.exe
+├── LICENSE.txt
+└── ffmpeg/
+    ├── bin/
+    │   ├── ffmpeg.exe
+    │   └── ffprobe.exe
+    ├── LICENSE
+    └── COPYING
+```
+
+Pick a "release full" build from [gyan.dev](https://www.gyan.dev/ffmpeg/builds/)
+or an official build from [ffmpeg.org](https://ffmpeg.org/download.html), and
+keep the `LICENSE` / `COPYING` files that come with it. The bundled FFmpeg is
+distributed under the GPL, with its own licence text in that folder; Clip
+Creator's own code is MIT (see [LICENSE](LICENSE)). FFmpeg source is available
+from the upstream project.
+
+`ffmpegPath` stays configurable: leave it at the default `ffmpeg/bin` for a
+bundled build, point it at another folder, or leave it blank to use the system
+PATH. **Detect** in Settings scans the usual install locations and validates each
+candidate.
 
 ## Using the editor
 
 Clips are edited one at a time on a filmstrip timeline. Each clip keeps one or
-more **segments** — the parts of the recording you want to keep; the gaps
-between them are removed and the kept parts joined into a single output.
+more **segments** — the parts of the recording you want to keep; the gaps between
+them are removed and the kept parts joined into a single output.
 
-- Drag a segment block's edges to set its in/out point; **+ Add segment** (or
+- Drag a segment block's edges to set its in/out point; **+ Add / split** (or
   double-click the timeline) adds another keep-range.
 - **Loop preview** plays only the kept parts so you can check the cut.
+- The **cut badge** tells you how the clip will be processed before you commit:
+  - **Passthrough · no re-encode** — the file is already the right codec,
+    container and size; the video is copied untouched
+  - **Fast cut · keyframe-aligned** — a lossless stream copy that starts on the
+    nearest keyframe, so it can begin up to about one keyframe interval early
+  - **Re-encode · exact cut** — filters, a format change, a size target the copy
+    can't meet, or exact cut precision
+- When a fast cut would start early, the editor shows `starts up to N s early`
+  and a **Make exact** button.
 - **DONE** (`Ctrl+Enter`) sends the clip to background processing and loads the
   next pending file. Its mode — *Process* or *Process & send* — is set per-clip
   or via the **DONE button default** setting.
 - Keyboard: `Space` play/pause, `←/→` step a frame, `Shift+←/→` step a second,
-  `I` / `O` set the active segment's in/out.
+  `Alt+←/→` nudge the active segment, `Alt+Shift+←/→` resize it, `I` / `O` set its
+  in/out, `+` split or add a segment, `Ctrl+Z` / `Ctrl+Shift+Z` undo/redo.
 
-The in-app **?** (Help) modal documents every setting and shortcut in depth.
+Finished clips are named `{name}_{seconds}s_{MB}MB_{id}.{ext}`, for example
+`sample_cut_12s_4.2MB_ab12cd34.mp4`. The **Output** drawer has search, sort,
+paging, thumbnails, rename, download, send and delete. Renaming changes the
+display name only; the file keeps its name.
+
+Source uploads are kept for **Keep uploads for (days)** (default 2, `0` = until
+you clear them), so a finished job can be reopened with **Edit again** and
+exported again without re-uploading.
 
 ## Configure Discord
 
@@ -112,80 +191,104 @@ Open **Settings** in the top-right.
 ### Webhook (recommended — no ToS risk)
 
 In Discord: **Channel → Edit → Integrations → Webhooks → New Webhook → Copy URL**.
-Paste it into Settings, mode "Webhook". Done.
+Paste it into Settings, choose mode "Webhook". Done.
 
 ### User token / Bearer / Bot
 
-Pick "User token / Bot / Bearer" in the dropdown and paste your token.
+Pick "User token / Bot / Bearer" and paste your token. Set the **Token prefix**
+to blank for a user token, `Bot` for a bot token, or `Bearer` for OAuth2.
 
-> **Heads up:** sending messages with a *user account token* is technically
-> a Discord ToS violation ("self-bot"), even for personal use. Use a
-> webhook unless you specifically need a real user identity on the message.
+> **Heads up:** sending messages with a *user account token* is technically a
+> Discord ToS violation ("self-bot"), even for personal use. Use a webhook unless
+> you specifically need a real user identity on the message.
 
-**Get token via browser** (Settings) opens Chrome, Edge or Brave, waits while
-you log in to Discord, and copies the token it sends. It needs Playwright, so it
-only works when running from source. Zen Browser is not supported. The token is
-saved to `config.json` only when you click Save; that file is git-ignored.
+The token is stored in `config.json` only when you click Save; that file is
+git-ignored and the UI masks the value after saving.
 
 The Discord channel ID is the last number in
 `https://discord.com/channels/<server>/<channel>`.
 
-## Settings reference
+## Settings
 
-The in-app Help modal and `settings-descriptions.md` cover every option in
-detail. A few of the most-used keys:
+[static/docs.md](static/docs.md) is the single full settings reference — it is
+also the app's in-app **?** help. A few of the most-used keys:
 
 | Key | Default | Notes |
 |---|---|---|
 | `ffmpegPath` | `ffmpeg/bin` | Folder with `ffmpeg.exe` / `ffprobe.exe`. Empty = system PATH. |
 | `hardware` | `auto` | `auto` / `cpu` / `amd` / `nvidia` / `intel` — `auto` picks the best validated family |
-| `codec` | `av1` | `auto` / `h264` / `hevc` / `av1`. Auto prefers available hardware codecs in the order AV1, HEVC, H.264. |
-| `container` | `mp4` | `mp4` / `mkv` / `webm` |
-| `targetSizeMb` | `20` | Size cap in decimal MB, used when `discordTier` is `custom`. `0` = quality mode (CRF/CQ). |
-| `discordTier` | `free` | Size preset. `custom` uses the target size, `free` caps at 20 MB, `basic` at 50 MB, and `nitro` at 500 MB. |
-| `vibrance` | `1.0` | 1.0 = neutral, 1.2 = +20% saturation |
-| `stretch` | `false` | Automatically stretch sources wider or narrower than 16:9. The editor offers per-clip overrides. |
-| `volumeBoost` | `none` | `none` / `low` / `medium` / `high`, or a dB number |
-| `doneAction` | `process` | DONE default: `process` / `process_send` |
-| `cleanupDays` | `14` | Delete `uploads/` & `output/` files older than N days (`0` = never) |
-| `discordMode` | `webhook` | `webhook` or `token` |
+| `codec` | `av1` | `auto` / `h264` / `hevc` / `av1`. Auto prefers validated hardware AV1, then HEVC, then H.264. |
+| `container` | `mp4` | `mp4` / `mkv` / `webm` (WebM is AV1-only) |
+| `targetSizeMb` | `20` | Decimal MB cap, used when `discordTier` is `custom`. `0` = constant-quality mode. |
+| `discordTier` | `free` | `custom` uses the target size; `free` = 20 MB, `basic` = 50 MB, `nitro` = 500 MB |
+| `frameAccurateCutMode` | `auto` | `auto` / `always` / `never` — see Cut precision |
+| `stretch` | `false` | Stretch sources wider or narrower than 16:9. Per-clip overrides exist. |
+| `cleanupDays` | `14` | Delete `output/` files and thumbnails older than N days (`0` = never) |
+| `retainUploadsDays` | `2` | Keep source uploads for re-editing (`0` = until Clear uploads) |
+
+The full list and the exact auto-resolution thresholds live in
+[static/docs.md](static/docs.md).
 
 ## Run the tests
 
-A dev-only `pytest` suite lives in `tests/` — exhaustive unit tests for the
-decision logic plus real-encode integration and API tests.
+A dev-only `pytest` suite lives in `tests/` — unit tests for the decision logic
+plus real-encode integration and API tests.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\test.ps1
+```
+
+The script creates `.venv` if needed, installs `requirements.txt` when the
+runtime packages are missing, installs `requirements-dev.txt` when pytest is
+missing, then runs `python -m pytest -q` and returns pytest's exit code.
+
+To run it by hand:
 
 ```cmd
-.venv\Scripts\pip install pytest
-.venv\Scripts\python -m pytest
+.venv\Scripts\pip install -r requirements-dev.txt
+.venv\Scripts\python -m pytest -q
 ```
 
 Tests skip cleanly when FFmpeg is unavailable; hardware-encoder tests run only
 for the encoders the startup probe finds usable on this machine.
 
+## Continuous integration
+
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs on `windows-latest`:
+Python 3.12, `requirements.txt` + `requirements-dev.txt`, FFmpeg via Chocolatey,
+then `python -m pytest -q --maxfail=5`. A second job builds the exe with
+PyInstaller; it is allowed to fail so packaging rot is visible without blocking a
+merge.
+
 ## Repository layout
 
 ```
-app.py                — Flask backend, FFmpeg pipeline, job system, Discord
-launcher.py           — Entry point for the bundled exe (browser + server)
-clip_creator.spec     — PyInstaller spec
-templates/index.html  — UI
-static/app.js         — front-end logic
-static/styles.css     — dark / light theme
-static/docs.md        — in-app help content (the ? modal)
-settings-descriptions.md — long-form settings reference
-Benchmark Report.md   — full AV1 benchmark tables (quality, size error, speed)
-Benchmark Results Summary.md — why the AV1 presets are set the way they are
-start.bat             — creates .venv, installs requirements, runs launcher.py (server + browser)
-tests/                — pytest suite (dev-only)
-config.example.json   — copy to config.json and edit
-requirements.txt      — Flask, requests, Werkzeug (pytest and playwright are optional)
+app.py                        — Flask backend, FFmpeg pipeline, job system, Discord
+launcher.py                   — Entry point for the bundled exe (browser + server)
+clip_creator.spec             — PyInstaller spec (bundles static/, templates/, waitress)
+installer/clipcreator.iss     — Inno Setup installer script
+templates/index.html          — UI
+static/app.js                 — front-end logic
+static/styles.css             — dark / light theme
+static/docs.md                — in-app help and the single settings reference
+static/favicon.svg            — app / browser icon
+start.bat                     — creates .venv, installs requirements, runs launcher.py
+tools/test.ps1                — creates/uses .venv and runs pytest
+.github/workflows/ci.yml      — Windows CI (pytest + allowed-to-fail exe build)
+tests/                        — pytest suite (dev-only)
+requirements.txt              — runtime deps (Flask, requests, Werkzeug, waitress)
+requirements-dev.txt          — dev-only deps (pytest)
+config.example.json           — copy to config.json and edit
+Benchmark Report.md           — full AV1 benchmark tables (quality, size error, speed)
+Benchmark Results Summary.md  — why the AV1 presets are set the way they are
 ```
 
-`encoder_cache.json` and `jobs_state.json` are generated sidecar files — safe to
-delete (they regenerate; deleting `encoder_cache.json` forces an encoder
-re-probe).
+`encoder_cache.json`, `jobs_state.json` and `output_meta.json` are generated
+sidecar files — safe to delete (they regenerate; deleting `encoder_cache.json`
+forces an encoder re-probe, and deleting `output_meta.json` drops output display
+names and captions).
 
 ## License
 
-Personal project — do whatever you want with it.
+Clip Creator's own code is MIT — see [LICENSE](LICENSE). A bundled FFmpeg build
+keeps its own GPL licence and attribution in `ffmpeg/`.

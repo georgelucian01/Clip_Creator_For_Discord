@@ -33,8 +33,9 @@ def test_health(client):
 def test_capabilities(client):
     body = client.get("/api/capabilities").get_json()
     assert isinstance(body, dict)
+    assert body["status"] in ("pending", "ready", "error")
     # CPU encoders are always reported
-    assert "libx264" in body
+    assert "libx264" in body["encoders"]
 
 
 # ---------- upload ----------

@@ -1,18 +1,13 @@
+# Runtime dependencies - installed by start.bat and bundled into ClipCreator.exe.
 Flask>=3.0
 requests>=2.31
 Werkzeug>=3.0
+# Production WSGI server used by the frozen .exe instead of the Werkzeug dev server.
+waitress>=3.0
 
 # Phase 2 added NO new Python dependencies. Thumbnail generation, HDR/crop
 # detection, capability probing and the integrity check all run through the
 # bundled ffmpeg/ffprobe binaries - nothing extra to install.
 
-# Build-time only (uncomment to bundle the .exe)
-# pyinstaller>=6.0
-
-# Dev-only - the smoke test suite in tests/. Not bundled into the .exe.
-# Install with: pip install pytest
-# pytest>=8.0
-
-# Optional - only needed for the "Get token via browser" helper in Settings.
-# pip install playwright   (browsers are NOT downloaded; ZEN/Chrome/etc. are launched directly)
-# playwright>=1.40
+# Dev / build-time dependencies (pytest, PyInstaller notes) are in
+# requirements-dev.txt. They are never bundled into the .exe.

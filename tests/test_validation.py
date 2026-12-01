@@ -48,15 +48,21 @@ def test_delete_output_traversal_rejected(client):
 
 
 # ---------- coerce_config_values ----------
+# B-CFG1: returns (cleaned, errors: list[str]); a bad value drops only its own
+# key and reports a message instead of discarding the whole dict.
+def _has_error(errors, key):
+    return any(key in e for e in errors)
+
+
 def test_coerce_target_size_numeric_string():
-    cleaned, err = a.coerce_config_values({"targetSizeMb": "12.5"})
-    assert err is None
+    cleaned, errors = a.coerce_config_values({"targetSizeMb": "12.5"})
+    assert errors == []
     assert cleaned["targetSizeMb"] == 12.5
 
 
 def test_coerce_target_size_rejects_garbage():
-    _, err = a.coerce_config_values({"targetSizeMb": "garbage"})
-    assert err and "targetSizeMb" in err
+    _, errors = a.coerce_config_values({"targetSizeMb": "garbage"})
+    assert _has_error(errors, "targetSizeMb")
 
 
 def test_coerce_target_size_bounds():
@@ -71,17 +77,29 @@ def test_coerce_vibrance_bounds():
 
 
 def test_coerce_unknown_keys_dropped():
-    cleaned, err = a.coerce_config_values({"notARealKey": 1, "vibrance": 1.2})
-    assert err is None
+    cleaned, errors = a.coerce_config_values({"notARealKey": 1, "vibrance": 1.2})
+    assert errors == []
     assert "notARealKey" not in cleaned
     assert cleaned["vibrance"] == 1.2
 
 
 def test_coerce_enum_rejected():
-    _, err = a.coerce_config_values({"container": "flv"})
-    assert err and "container" in err
-    cleaned, err = a.coerce_config_values({"container": "mkv"})
-    assert err is None and cleaned["container"] == "mkv"
+    _, errors = a.coerce_config_values({"container": "flv"})
+    assert _has_error(errors, "container")
+    cleaned, errors = a.coerce_config_values({"container": "mkv"})
+    assert errors == [] and cleaned["container"] == "mkv"
+
+
+def test_coerce_keeps_valid_keys_when_one_value_is_bad():
+    """The B-CFG1 defect: one bad value used to reset the whole config."""
+    cleaned, errors = a.coerce_config_values(
+        {"vibrance": "loud", "codec": "hevc", "targetSizeMb": 12,
+         "discordWebhook": "https://example.invalid/hook"})
+    assert _has_error(errors, "vibrance")
+    assert cleaned["codec"] == "hevc"
+    assert cleaned["targetSizeMb"] == 12
+    assert cleaned["discordWebhook"].endswith("/hook")
+    assert "vibrance" not in cleaned
 
 
 def test_coerce_strict_bool():
@@ -92,8 +110,8 @@ def test_coerce_strict_bool():
     assert a.coerce_config_values({"stretch": "yes"})[0]["stretch"] is True
     assert a.coerce_config_values({"stretch": "0"})[0]["stretch"] is False
     # anything else is rejected, not silently treated as True
-    _, err = a.coerce_config_values({"stretch": "maybe"})
-    assert err and "stretch" in err
+    _, errors = a.coerce_config_values({"stretch": "maybe"})
+    assert _has_error(errors, "stretch")
 
 
 def test_coerce_max_concurrent_bracket():
@@ -103,8 +121,19 @@ def test_coerce_max_concurrent_bracket():
 
 def test_coerce_never_raises_on_junk():
     # attribute access on None / unexpected types must yield an error, not raise
-    cleaned, err = a.coerce_config_values({"targetSizeMb": None})
-    assert err and "targetSizeMb" in err
+    cleaned, errors = a.coerce_config_values({"targetSizeMb": None})
+    assert _has_error(errors, "targetSizeMb")
+
+
+def test_coerce_normalizes_legacy_hardware_always():
+    cleaned, errors = a.coerce_config_values({"encoderQualityMode": "hardware_always"})
+    assert errors == [] and cleaned["encoderQualityMode"] == "auto"
+
+
+def test_coerce_cut_precision_policy():
+    assert a.coerce_config_values({"frameAccurateCutMode": "always"})[0][
+        "frameAccurateCutMode"] == "always"
+    assert a.coerce_config_values({"frameAccurateCutMode": "sometimes"})[1]
 
 
 # ---------- /api/process validation ----------

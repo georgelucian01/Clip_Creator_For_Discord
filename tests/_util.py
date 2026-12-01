@@ -17,7 +17,8 @@ def base_opts(**over) -> dict:
     o = {
         "codec": "h264", "container": "mp4", "hardware": "cpu",
         "targetSizeMb": 0, "vibrance": 1.0, "stretch": False,
-        "frameAccurateCut": False, "twoPass": True, "tenBit": False,
+        "frameAccurateCut": False, "frameAccurateCutMode": "never",
+        "twoPass": True, "tenBit": False,
         "normalizeAudio": True, "volumeBoost": "none", "fpsMode": "source",
         "fpsCustom": 48, "outputHeight": "source", "encoderQualityMode": "auto",
         "encodeSpeed": "fast", "audioCodec": "aac", "audioBitrateMode": "auto",

@@ -3,17 +3,34 @@
   const $  = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 
+  const API_TOKEN = document.querySelector('meta[name="api-token"]')?.content || "";
+  const APP_VERSION = document.querySelector('meta[name="app-version"]')?.content || "";
+  const MUTATING = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+  // Every mutating API call carries the per-process token injected into the
+  // page. A cross-origin page cannot read it, so it cannot drive the API.
+  function apiFetch(url, opts = {}) {
+    const method = (opts.method || "GET").toUpperCase();
+    const o = { ...opts, headers: { ...(opts.headers || {}) } };
+    if (API_TOKEN && MUTATING.has(method)) o.headers["X-Api-Token"] = API_TOKEN;
+    return fetch(url, o);
+  }
+
   const DISCORD_TIERS = { free: 20, basic: 50, nitro: 500 };
   const CODEC_LABELS_UI = { auto: "Auto codec", h264: "H.264", hevc: "HEVC", av1: "AV1" };
   const HW_LABELS_UI = {
     auto: "Auto-detect", cpu: "CPU", amd: "AMD", nvidia: "NVENC", intel: "QSV",
   };
-
+  const CUT_LABELS = {
+    PASSTHROUGH: ["Passthrough · no re-encode", "pass"],
+    STREAM_COPY_CUT: ["Fast cut · keyframe-aligned", "copy"],
+    FULL_ENCODE: ["Re-encode · exact cut", "full"],
+  };
+  const PAGE_SIZE = 50;
 
   // ---------- inline SVG icons (single set, stroke 2) ----------
   const IC_X_SMALL = '<svg class="ic" viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
   const IC_CHECK = '<svg class="ic" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5"/></svg>';
-  const IC_X = '<svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
   const IC_PLAY_FILL = '<svg class="ic" viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>';
   const IC_PAUSE = '<svg class="ic" viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg>';
   const IC_STOP = '<svg class="ic" viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>';
@@ -27,17 +44,22 @@
 
   const state = {
     // clip: {id, file, filename, info, segments:[{id,start,end}], activeSegId,
-    //        vibrance, stretch, fpsOverride, doneMode, busyUploading, _ctl}
+    //        vibrance, stretch, fpsOverride, volumeOverride, doneMode, caption,
+    //        frameAccurate, prediction, _ctl}
     pending: [],        // uploaded clips waiting to be edited
     editing: null,      // the one clip currently in the editor slot
     jobs: [],           // tracked background jobs (processing panel)
     jobPoll: null,
     config: null,
     caps: null,
+    health: null,
     outputSort: localStorage.getItem("clipOutputSort") || "newest",
+    outputQuery: "",
+    outputs: { items: [], total: 0, offset: 0, loading: false },
     queueExpanded: localStorage.getItem("clipQueueExpanded") === "1",
     processingExpanded: false,
     confirmResolve: null,
+    sendFiles: [],
   };
 
   // ---------- toast ----------
@@ -111,7 +133,14 @@
     while (b >= 1000 && i < u.length - 1) { b /= 1000; i++; }
     return `${b.toFixed(b < 10 && i ? 2 : 1)} ${u[i]}`;
   };
+  const fmtMb = (mb) => (mb >= 10 ? mb.toFixed(1) : mb.toFixed(2));
   const uid = () => Math.random().toString(36).slice(2, 9);
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    })[c]);
+  }
 
   // ---------- theme ----------
   function applyTheme(theme) {
@@ -132,10 +161,89 @@
     else applyTheme("dark");
   })();
 
+  // ---------- modals (S3: dialog semantics + focus trap + restore) ----------
+  const modalReturnFocus = new Map();
+  const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+  function openModal(id) {
+    const el = document.getElementById(id);
+    if (!el || el.classList.contains("show")) return;
+    modalReturnFocus.set(id, document.activeElement);
+    el.classList.add("show");
+    el.setAttribute("aria-hidden", "false");
+    const preferred = id === "confirm-modal"
+      ? el.querySelector("#confirm-ok")
+      : el.querySelector(".modal-body " + FOCUSABLE);
+    (preferred || el.querySelector(FOCUSABLE) || el).focus({ preventScroll: true });
+  }
+  function closeModal(id) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.classList.remove("show");
+    el.setAttribute("aria-hidden", "true");
+    const back = modalReturnFocus.get(id);
+    modalReturnFocus.delete(id);
+    if (back && back.isConnected) {
+      try { back.focus({ preventScroll: true }); } catch { /* ignore */ }
+    }
+  }
+  function visibleModal() {
+    const modals = $$(".modal.show");
+    return modals.length ? modals[modals.length - 1] : null;
+  }
+
+  document.addEventListener("click", (e) => {
+    const c = e.target.closest("[data-close]");
+    if (!c) return;
+    if (c.dataset.close === "confirm-modal" && state.confirmResolve) {
+      state.confirmResolve(false);
+      state.confirmResolve = null;
+    }
+    closeModal(c.dataset.close);
+  });
+  document.querySelectorAll(".modal").forEach((m) => {
+    m.addEventListener("click", (e) => {
+      if (e.target !== m) return;
+      if (m.id === "confirm-modal" && state.confirmResolve) {
+        state.confirmResolve(false);
+        state.confirmResolve = null;
+      }
+      closeModal(m.id);
+    });
+  });
+
+  function confirmAction(message, title = "Confirm") {
+    return new Promise((resolve) => {
+      state.confirmResolve = resolve;
+      $("#confirm-title").textContent = title;
+      $("#confirm-msg").textContent = message;
+      openModal("confirm-modal");
+    });
+  }
+  $("#confirm-ok").onclick = () => {
+    closeModal("confirm-modal");
+    if (state.confirmResolve) state.confirmResolve(true);
+    state.confirmResolve = null;
+  };
+
+  $("#btn-shortcuts").onclick = () => openModal("shortcuts-modal");
+  $("#btn-add-more").onclick = () => $("#file-input").click();
+
+  $("#btn-queue-expand").onclick = () => {
+    state.queueExpanded = !state.queueExpanded;
+    localStorage.setItem("clipQueueExpanded", state.queueExpanded ? "1" : "0");
+    $("#queue-bar").classList.toggle("expanded", state.queueExpanded);
+  };
+  if (state.queueExpanded) $("#queue-bar").classList.add("expanded");
+
+  $("#btn-processing-toggle").onclick = () => {
+    state.processingExpanded = !state.processingExpanded;
+    updateChrome();
+  };
+
   // ---------- chrome / layout ----------
   function hasClipsInFlight() {
-    return state.pending.length > 0 || !!state.editing ||
-      state.pending.some((c) => c.busyUploading);
+    return state.pending.length > 0 || !!state.editing;
   }
 
   function updateChrome() {
@@ -176,203 +284,143 @@
     } catch { /* ignore */ }
   }
 
-  async function loadHealth() {
-    const dot = $("#health-dot");
+  // ---------- health / FFmpeg setup (O1) ----------
+  function renderHealth() {
+    const ok = !!state.health?.ffmpeg;
+    const chip = $("#health-chip");
+    chip.classList.toggle("ok", ok);
+    chip.classList.toggle("err", !ok);
+    $("#health-label").textContent = ok
+      ? "Ready"
+      : (state.health ? "FFmpeg missing" : "Server unreachable");
+    chip.title = ok
+      ? (state.health.ffmpeg_version || "FFmpeg is available")
+      : "FFmpeg is required — click for the setup steps";
+    document.body.classList.toggle("ffmpeg-missing", !ok);
+    $("#dropzone-default").classList.toggle("hidden", !ok);
+    $("#setup-card").classList.toggle("hidden", ok);
+  }
+
+  async function loadHealth(force = false) {
     try {
-      const h = await fetch("/api/health").then((r) => r.json());
-      dot.className = `health-dot ${h.ffmpeg ? "ok" : "err"}`;
-      dot.title = h.ffmpeg ? `ffmpeg OK` : "ffmpeg not found - check Settings";
+      state.health = await fetch(`/api/health${force ? "?force=1" : ""}`).then((r) => r.json());
     } catch {
-      dot.className = "health-dot err";
-      dot.title = "Could not reach server";
+      state.health = { ffmpeg: false };
     }
+    renderHealth();
   }
 
-  function confirmAction(message, title = "Confirm") {
-    return new Promise((resolve) => {
-      state.confirmResolve = resolve;
-      $("#confirm-title").textContent = title;
-      $("#confirm-msg").textContent = message;
-      openModal("confirm-modal");
-    });
-  }
-  $("#confirm-ok").onclick = () => {
-    closeModal("confirm-modal");
-    if (state.confirmResolve) state.confirmResolve(true);
-    state.confirmResolve = null;
-  };
-  document.querySelector("#confirm-modal [data-close='confirm-modal']")?.addEventListener("click", () => {
-    if (state.confirmResolve) state.confirmResolve(false);
-    state.confirmResolve = null;
-  });
-
-  $("#btn-shortcuts").onclick = () => openModal("shortcuts-modal");
-  $("#btn-add-more").onclick = () => $("#file-input").click();
-
-  $("#btn-queue-expand").onclick = () => {
-    state.queueExpanded = !state.queueExpanded;
-    localStorage.setItem("clipQueueExpanded", state.queueExpanded ? "1" : "0");
-    $("#queue-bar").classList.toggle("expanded", state.queueExpanded);
-  };
-  if (state.queueExpanded) $("#queue-bar").classList.add("expanded");
-
-  $("#btn-processing-toggle").onclick = () => {
-    state.processingExpanded = !state.processingExpanded;
-    updateChrome();
-  };
-
-  // ---------- modals / drawer ----------
-  function openModal(id) { $(`#${id}`).classList.add("show"); }
-  function closeModal(id) { $(`#${id}`).classList.remove("show"); }
-  document.addEventListener("click", (e) => {
-    const c = e.target.closest("[data-close]");
-    if (!c) return;
-    if (c.dataset.close === "confirm-modal" && state.confirmResolve) {
-      state.confirmResolve(false);
-      state.confirmResolve = null;
-    }
-    closeModal(c.dataset.close);
-  });
-  document.querySelectorAll(".modal").forEach((m) => {
-    m.addEventListener("click", (e) => {
-      if (e.target !== m) return;
-      // dismissing the confirm backdrop must also settle the pending confirm
-      // (as "no") - otherwise the awaiting caller hangs forever.
-      if (m.id === "confirm-modal" && state.confirmResolve) {
-        state.confirmResolve(false);
-        state.confirmResolve = null;
-      }
-      m.classList.remove("show");
-    });
-  });
-  $("#btn-settings").onclick = () => { openModal("settings-modal"); loadBrowserChoice(); updateSettingsUI(); };
-
-  // Discord token helper: pick a browser, open discord.com, capture Authorization
-  let detectedBrowsers = [];
-  async function loadBrowserChoice() {
-    const sel = $("#browser-choice");
-    try {
-      const data = await fetch("/api/browsers").then((r) => r.json());
-      detectedBrowsers = data.browsers || [];
-      sel.innerHTML = "";
-      if (!detectedBrowsers.length) {
-        sel.disabled = true;
-        sel.innerHTML = '<option value="">No browsers detected</option>';
-        return;
-      }
-      detectedBrowsers.forEach((b, i) => {
-        const opt = document.createElement("option");
-        opt.value = String(i);
-        opt.textContent = b.supported === false ? `${b.name} (auto-capture not supported)` : b.name;
-        opt.disabled = b.supported === false;
-        sel.appendChild(opt);
-      });
-      sel.disabled = false;
-    } catch {
-      sel.disabled = true;
-      sel.innerHTML = '<option value="">Could not detect browsers</option>';
-    }
-  }
-
-  $("#btn-get-token").addEventListener("click", async () => {
-    const status = $("#token-fetch-status");
-    const btn = $("#btn-get-token");
-    const sel = $("#browser-choice");
-    const b = detectedBrowsers[Number(sel.value)];
-    if (!b || b.supported === false) {
-      status.textContent = b ? "Zen isn't supported for auto-capture - paste the token manually or use Brave/Chrome/Edge." : "Pick a browser first.";
+  $("#health-chip").onclick = () => {
+    if (state.health && !state.health.ffmpeg) {
+      $("#dropzone").scrollIntoView({ behavior: "smooth", block: "center" });
       return;
     }
-    btn.disabled = true;
-    status.textContent = "Opening browser - log in if asked, then wait…";
+    openModal("settings-modal");
+  };
+  $("#btn-setup-settings").onclick = (e) => { e.stopPropagation(); openModal("settings-modal"); };
+
+  async function detectFfmpeg(targetEl, applyBest = false) {
+    if (targetEl) targetEl.innerHTML = '<span class="muted small">Scanning…</span>';
+    let data;
     try {
-      const res = await fetch("/api/discord-token-via-browser", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ executablePath: b.executablePath, profilePath: b.profilePath, engine: b.engine }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        status.textContent = data.error || "Failed";
-        toast(data.error || "Failed to capture token", "err");
-      } else {
-        $("#settings-modal [name=discordToken]").value = data.token;
-        const prefix = $("#settings-modal [name=discordTokenPrefix]");
-        prefix.value = data.prefix === "Bearer" || data.prefix === "Bot" ? data.prefix : "";
-        status.textContent = "Token captured - review then Save.";
-        toast("Token captured", "ok");
-      }
+      data = await apiFetch("/api/ffmpeg/detect", { method: "POST" }).then((r) => r.json());
     } catch (e) {
-      status.textContent = "Failed: " + e;
-      toast("Failed to capture token", "err");
-    } finally {
-      btn.disabled = false;
+      if (targetEl) targetEl.innerHTML = '<span class="err small">Could not reach the server.</span>';
+      return [];
     }
-  });
-  $("#btn-outputs").onclick = () => { refreshOutputs(); $("#output-drawer").classList.toggle("show"); };
-  $("#btn-docs").onclick = () => { openDocs(); };
+    const candidates = (data.candidates || []).filter((c) => c.valid);
+    if (targetEl) {
+      targetEl.innerHTML = candidates.length
+        ? candidates.map((c, i) => `
+            <div class="setup-candidate">
+              <div class="setup-candidate-path" title="${escapeHtml(c.path)}">${escapeHtml(c.path)}</div>
+              <button type="button" class="btn ghost small" data-apply="${i}">Use this</button>
+            </div>`).join("")
+        : '<span class="muted small">No FFmpeg found. Install it, or set the path manually in Settings.</span>';
+      targetEl.querySelectorAll("[data-apply]").forEach((b) => {
+        b.onclick = () => applyFfmpegPath(candidates[Number(b.dataset.apply)].path);
+      });
+    }
+    if (applyBest && candidates.length) await applyFfmpegPath(candidates[0].path);
+    return candidates;
+  }
 
-  $("#btn-send-selected").onclick = async () => {
-    const names = getSelectedOutputs();
-    if (!names.length) { toast("Select clips to send", "info"); return; }
-    await sendBatch(names);
+  async function applyFfmpegPath(path) {
+    try {
+      const r = await apiFetch("/api/config", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ffmpegPath: path }),
+      }).then((x) => x.json());
+      if (r.error) throw new Error(r.error);
+      toast("FFmpeg path saved", "ok");
+      await loadHealth(true);
+      const field = $("#settings-modal [name=ffmpegPath]");
+      if (field) field.value = path;
+    } catch (e) {
+      toast(`Could not save FFmpeg path: ${e.message}`, "err");
+    }
+  }
+
+  $("#btn-detect-ffmpeg").onclick = (e) => {
+    e.stopPropagation();
+    detectFfmpeg($("#setup-candidates"));
   };
-
-  $("#output-sort").value = state.outputSort;
-  $("#output-sort").onchange = () => {
-    state.outputSort = $("#output-sort").value;
-    localStorage.setItem("clipOutputSort", state.outputSort);
-    refreshOutputs();
-  };
-
-  $("#btn-delete-all").onclick = async () => {
-    const items = await fetch("/api/outputs").then((r) => r.json()).catch(() => []);
-    if (!items.length) { toast("Nothing to delete", "info"); return; }
-    if (!await confirmAction(`Delete all ${items.length} output clip(s)? This cannot be undone.`, "Delete all")) return;
-    const r = await fetch("/api/outputs", { method: "DELETE" }).then((x) => x.json()).catch(() => ({}));
-    if (r.deleted != null) toast(`Deleted ${r.deleted} clip(s)`, "ok");
-    refreshOutputs();
+  $("#btn-detect-inline").onclick = async (e) => {
+    e.preventDefault();
+    const before = $("#settings-modal [name=ffmpegPath]").value;
+    const cands = await detectFfmpeg(null, true);
+    if (!cands.length) toast("No FFmpeg found - set the path manually", "info");
+    else if ($("#settings-modal [name=ffmpegPath]").value === before) {
+      $("#settings-modal [name=ffmpegPath]").value = cands[0].path;
+    }
   };
 
   // ---------- drop zone ----------
   const dz = $("#dropzone");
   const fi = $("#file-input");
-  dz.addEventListener("click", () => fi.click());
+  function openFilePicker() {
+    if (document.body.classList.contains("ffmpeg-missing")) {
+      $("#dropzone").scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
+    fi.click();
+  }
+  dz.addEventListener("click", (e) => {
+    if (e.target.closest("button")) return;
+    openFilePicker();
+  });
   dz.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fi.click(); }
+    if (e.target !== dz) return;
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openFilePicker(); }
   });
   dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("drag"); });
   dz.addEventListener("dragleave", () => dz.classList.remove("drag"));
   dz.addEventListener("drop", (e) => {
     e.preventDefault(); dz.classList.remove("drag");
-    // snapshot to Array — DataTransfer.files is live and clears on drop end
+    if (document.body.classList.contains("ffmpeg-missing")) return;
     handleFiles(Array.from(e.dataTransfer.files));
   });
+  $("#btn-browse").onclick = (e) => { e.stopPropagation(); openFilePicker(); };
+  $("#btn-how-it-works").onclick = (e) => { e.stopPropagation(); openDocs(); };
   fi.addEventListener("change", (e) => {
-    // CRITICAL: snapshot to Array BEFORE clearing the input. e.target.files is
-    // a live FileList — `fi.value = ""` wipes it, and since handleFiles is
-    // async, the second iteration would see an empty list (only 1st uploaded).
     const picked = Array.from(e.target.files);
     fi.value = "";
     handleFiles(picked);
   });
 
   async function handleFiles(files) {
+    if (state.health && !state.health.ffmpeg) {
+      toast("FFmpeg is required before videos can be processed", "err");
+      return;
+    }
     for (const f of files) {
       if (!f.type.startsWith("video/") && !/\.(mp4|mkv|mov|webm|avi|flv)$/i.test(f.name)) {
         toast(`Skipping non-video: ${f.name}`, "err"); continue;
       }
-      const clip = {
-        id: uid(), file: f, filename: null, info: null,
-        segments: [], activeSegId: null,
-        vibrance: state.config?.vibrance ?? 1.0,
-        stretch: "default",
-        exportPreset: "",
-        fpsOverride: "default",
-        volumeOverride: "default",
-        doneMode: state.config?.doneAction || "process",
-        busyUploading: true, uploadProgress: 0,
-      };
+      const clip = newClip(f.name);
+      clip.file = f;
+      clip.busyUploading = true;
+      clip.uploadProgress = 0;
       state.pending.push(clip);
       renderQueue();
       try {
@@ -385,6 +433,7 @@
         clip.busyUploading = false;
         loadNextIntoEditor();
       } catch (err) {
+        if (err.message === "ffmpeg_missing") await loadHealth(true);
         toast(`Upload failed: ${f.name} — ${err.message}`, "err");
         state.pending = state.pending.filter((c) => c.id !== clip.id);
         renderQueue();
@@ -392,29 +441,48 @@
     }
   }
 
+  function newClip(name) {
+    return {
+      id: uid(), file: { name }, filename: null, info: null,
+      segments: [], activeSegId: null,
+      vibrance: state.config?.vibrance ?? 1.0,
+      stretch: "default",
+      exportPreset: "",
+      fpsOverride: "default",
+      volumeOverride: "default",
+      doneMode: state.config?.doneAction || "process",
+      caption: "",
+      frameAccurate: false,
+      prediction: null, predictionState: "idle", _predSeq: 0,
+      busyUploading: false, uploadProgress: 0,
+    };
+  }
+
   function uploadFile(file, onProgress) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open("POST", "/api/upload");
+      xhr.setRequestHeader("Content-Type", "application/octet-stream");
+      xhr.setRequestHeader("X-Filename", file.name);
+      if (API_TOKEN) xhr.setRequestHeader("X-Api-Token", API_TOKEN);
       xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
       xhr.onload = () => {
         try {
           const j = JSON.parse(xhr.responseText);
           if (xhr.status >= 200 && xhr.status < 300) resolve(j);
-          else reject(new Error(j.error || `HTTP ${xhr.status}`));
+          else reject(new Error(j.error === "ffmpeg_missing"
+            ? "ffmpeg_missing"
+            : (j.detail || j.error || `HTTP ${xhr.status}`)));
         } catch { reject(new Error(`HTTP ${xhr.status}`)); }
       };
       xhr.onerror = () => reject(new Error("network"));
-      const fd = new FormData();
-      fd.append("file", file);
-      xhr.send(fd);
+      xhr.send(file);
     });
   }
 
   // ---------- pending strip + editor slot ----------
   const editorSlot = $("#editor-slot");
 
-  // pull the next fully-uploaded pending clip into the (empty) editor slot
   function loadNextIntoEditor() {
     if (!state.editing) {
       const idx = state.pending.findIndex((c) => !c.busyUploading);
@@ -440,7 +508,7 @@
     const clip = state.editing;
     if (!clip || clip.submitting) return;
     if (clip.filename) {
-      fetch(`/api/upload/${encodeURIComponent(clip.filename)}`, { method: "DELETE" }).catch(() => {});
+      apiFetch(`/api/upload/${encodeURIComponent(clip.filename)}`, { method: "DELETE" }).catch(() => {});
     }
     state.editing = null;
     loadNextIntoEditor();
@@ -451,18 +519,18 @@
     if (!clip) return;
     state.pending = state.pending.filter((c) => c.id !== id);
     if (clip.filename) {
-      fetch(`/api/upload/${encodeURIComponent(clip.filename)}`, { method: "DELETE" }).catch(() => {});
+      apiFetch(`/api/upload/${encodeURIComponent(clip.filename)}`, { method: "DELETE" }).catch(() => {});
     }
     renderQueue();
     updateChrome();
   }
 
   function renderEditorSlot() {
-    if (state.editing && editorSlot.firstElementChild?.dataset.id === state.editing.id)
+    if (state.editing && editorSlot.firstElementChild?.dataset.id === state.editing.id) {
       return;
+    }
     if (editorSlot.firstElementChild?.dataset.id) {
-      const previous = editorSlot.querySelector("video");
-      previous?.pause();
+      editorSlot.querySelector("video")?.pause();
     }
     editorSlot.innerHTML = "";
     if (!state.editing) {
@@ -523,14 +591,6 @@
     if (fill) fill.style.width = `${Math.round((clip.uploadProgress || 0) * 100)}%`;
   }
 
-  const normCodec = (n) => {
-    n = String(n || "").toLowerCase();
-    if (["h264", "avc", "avc1"].includes(n)) return "h264";
-    if (["hevc", "h265"].includes(n)) return "hevc";
-    if (n === "av1") return "av1";
-    return n;
-  };
-
   function effectiveStretch(clip) {
     if (clip.stretch === "on") return true;
     if (clip.stretch === "off") return false;
@@ -541,64 +601,67 @@
     return { ...state.config, ...DISCORD_PRESETS[clip.exportPreset] };
   }
 
-  // client-side mirror of the backend decide_mode() - drives the cut badge.
-  function predictMode(clip) {
-    const segs = clip.segments || [];
-    if (segs.length === 0) return { label: "No segments", cls: "none" };
-    if (segs.length > 1) return { label: "Full encode", cls: "full" };
-    const s = segs[0] || { start: 0, end: 0 };
-    const dur = clip.info?.duration || 0;
-    const cfg = clipSettings(clip);
-    const cutNeeded = Math.round(s.start * 1000) > 0 || Math.round((dur - s.end) * 1000) > 0;
-    const filters = effectiveStretch(clip) || Math.abs((clip.vibrance ?? 1) - 1) > 0.01;
-    const codecChange = cfg.codec !== "auto" && normCodec(clip.info?.codec) !== (cfg.codec || "h264");
-    const srcContainer = (clip.filename || "").split(".").pop().toLowerCase();
-    const containerChange = srcContainer !== (cfg.container || "mp4");
-    const frameAccurate = !!cfg.frameAccurateCut;
-    const targetMb = effectiveTargetMb(cfg);
-    const copyBytes = cutNeeded
-      ? ((clip.info.vbitrate || 0) + (clip.info.abitrate || 0)) * 1000 / 8 * (s.end - s.start) * 1.05
-      : clip.info.size;
-    const fpsMode = clip.fpsOverride === "default" ? cfg.fpsMode : clip.fpsOverride;
-    const fps = fpsMode === "custom" ? cfg.fpsCustom : Number(fpsMode);
-    const boost = clip.volumeOverride === "default" ? cfg.volumeBoost : clip.volumeOverride;
-    if (filters || codecChange || containerChange || (frameAccurate && cutNeeded)
-        || (fps > 0 && fps < clip.info.fps - 0.01)
-        || (clip.info.has_audio && boost && !["none", "off", "0"].includes(String(boost)))
-        || (cfg.tenBit && ["hevc", "av1"].includes(cfg.codec) && !clip.info.ten_bit)
-        || (Number(cfg.outputHeight) > 0 && Number(cfg.outputHeight) < clip.info.height)
-        || (targetMb > 0 && copyBytes > targetMb * 1_000_000))
-      return { label: "Full encode", cls: "full" };
-    if (cfg.codec === "auto") return { label: "Auto codec", cls: "none" };
-    if (!cutNeeded) return { label: "Passthrough", cls: "pass" };
-    return { label: "Stream-copy", cls: "copy" };
+  function effectiveTargetMb(vals) {
+    const tier = vals.discordTier;
+    if (tier && DISCORD_TIERS[tier] != null) return DISCORD_TIERS[tier];
+    return Number(vals.targetSizeMb) || 0;
   }
 
-  function parseTimecode(s) {
-    const values = String(s).trim().split(":");
-    if (values.some((v) => !/^\d+(\.\d+)?$/.test(v))) return null;
-    const parts = values.map(Number);
-    if (parts.some((v) => !Number.isFinite(v))) return null;
-    if (parts.length === 1) return parts[0];
-    if (parts.length === 2) return parts[0] * 60 + parts[1];
-    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
-    return null;
+  // Options sent for this clip - the same object feeds /api/predict and
+  // /api/process, so the badge can never disagree with the actual job.
+  function clipItemOpts(clip) {
+    const opts = { ...(DISCORD_PRESETS[clip.exportPreset] || {}) };
+    opts.vibrance = clip.vibrance;
+    opts.stretch = effectiveStretch(clip);
+    if (clip.frameAccurate) opts.frameAccurateCut = true;
+    if (clip.fpsOverride && clip.fpsOverride !== "default") opts.fpsMode = clip.fpsOverride;
+    if (clip.volumeOverride && clip.volumeOverride !== "default") opts.volumeBoost = clip.volumeOverride;
+    return opts;
   }
 
+  function clipItem(clip) {
+    return {
+      filename: clip.filename,
+      segments: [...clip.segments].sort((a, b) => a.start - b.start)
+        .map((s) => ({ start: s.start, end: s.end })),
+      caption: clip.caption || undefined,
+      opts: clipItemOpts(clip),
+    };
+  }
+
+  // ---------- server-backed prediction (C3b) ----------
+  function queuePrediction(clip) {
+    if (!clip || !clip.filename || !state.editing || state.editing.id !== clip.id) return;
+    clip.predictionState = "pending";
+    const seq = ++clip._predSeq;
+    clip._ctl?.renderPrediction();
+    clearTimeout(clip._predTimer);
+    clip._predTimer = setTimeout(async () => {
+      try {
+        const body = { items: [clipItem(clip)] };
+        const res = await apiFetch("/api/predict", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        if (seq !== clip._predSeq) return;      // a newer request superseded this one
+        if (!res.ok || !data.items?.length) throw new Error(data.error || `HTTP ${res.status}`);
+        clip.prediction = data.items[0];
+        clip.predictionState = "ok";
+      } catch {
+        if (seq !== clip._predSeq) return;
+        clip.prediction = null;
+        clip.predictionState = "error";
+      }
+      clip._ctl?.renderPrediction();
+    }, 250);
+  }
+
+  // ---------- editor card ----------
   function buildClipCard(clip) {
     const card = document.createElement("div");
     card.className = "clip";
     card.dataset.id = clip.id;
-
-    if (clip.busyUploading) {
-      card.innerHTML = `
-        <div class="clip-uploading">
-          <div class="clip-name">${escapeHtml(clip.file.name)}</div>
-          <div class="bar"><div class="upload-fill fill"></div></div>
-          <div class="muted small">uploading…</div>
-        </div>`;
-      return card;
-    }
 
     const dur = clip.info?.duration || 0;
     const fps = Math.max(1, clip.info?.fps || 30);
@@ -608,75 +671,96 @@
       <div class="clip-header">
         <div class="clip-name" title="${escapeHtml(clip.file.name)}">${escapeHtml(clip.file.name)}</div>
         <div class="clip-meta">${clip.info.width}×${clip.info.height} · ${escapeHtml(clip.info.codec)} · ${clip.info.fps ? Math.round(clip.info.fps) + "fps · " : ""}${fmtSize(clip.info.size)} · ${fmtTime(dur)}${hdr}</div>
-        <button class="btn ghost icon clip-remove" title="Remove"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        <button class="btn ghost icon clip-remove" title="Remove" aria-label="Remove clip"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
       </div>
-      <video preload="metadata" src="/api/preview/${encodeURIComponent(clip.filename)}" controls playsinline></video>
-      <div class="preview-status muted small hidden" role="status"></div>
-      <div class="editor">
-        <div class="timeline">
-          <div class="tl-film"></div>
-          <div class="tl-gaps"></div>
-          <div class="tl-segs"></div>
-          <div class="tl-new"></div>
-          <div class="tl-playhead"><span class="tl-playhead-idx"></span></div>
+      <div class="clip-body">
+        <div class="clip-stage">
+          <video preload="metadata" src="/api/preview/${encodeURIComponent(clip.filename)}" controls playsinline></video>
+          <div class="preview-status muted small hidden" role="status"></div>
+          <div class="editor">
+            <div class="timeline">
+              <div class="tl-film"></div>
+              <div class="tl-gaps"></div>
+              <div class="tl-segs"></div>
+              <div class="tl-new"></div>
+              <div class="tl-playhead"><span class="tl-playhead-idx"></span></div>
+            </div>
+            <div class="tl-toolbar">
+              <button class="btn ghost small tl-play" title="Play / pause (Space)"><svg class="ic" viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg><span>Play</span></button>
+              <button class="btn ghost small tl-add" title="Split the segment at the playhead, or add a segment in a gap.">+ Add / split</button>
+              <button class="btn ghost small tl-loop" title="Loop-play only the kept segments"><svg class="ic" viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg><span>Loop preview</span></button>
+              <span class="playhead-time muted small" title="Playhead time">0:00.000</span>
+              <span class="cut-badge"></span>
+              <span class="cut-warning hidden" role="status">
+                <span class="cut-warning-text"></span>
+                <button type="button" class="btn ghost small make-exact">Make exact</button>
+              </span>
+              <span class="keep-readout muted small"></span>
+              <span class="size-readout muted small" title="Exact size is known after encoding"></span>
+            </div>
+            <div class="cut-hint muted small hidden">Keyframe-aligned cuts can start up to one keyframe interval before your in-point. <button type="button" class="linkish cut-hint-docs">How cuts work</button></div>
+            <div class="seg-list"></div>
+            <div class="muted small tl-hint">Space play/pause · ←/→ step one frame · Shift+←/→ step 1s · I/O set in/out · + add or split · Alt+←/→ move · Alt+Shift+←/→ resize</div>
+          </div>
         </div>
-        <div class="tl-toolbar">
-          <button class="btn ghost small tl-play" title="Play / pause (Space)"><svg class="ic" viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg><span>Play</span></button>
-          <button class="btn ghost small tl-add" title="Split the segment at the playhead, or add a segment in a gap.">+ Add / split</button>
-          <button class="btn ghost small tl-loop" title="Loop-play only the kept segments"><svg class="ic" viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg><span>Loop preview</span></button>
-          <span class="playhead-time muted small" title="Playhead time">0:00.000</span>
-          <span class="cut-badge"></span>
-          <span class="keep-readout muted small"></span>
-        </div>
-        <div class="seg-list"></div>
-        <div class="muted small tl-hint">Space play/pause · ←/→ step one frame · Shift+←/→ step 1s · I/O set in/out · + add or split</div>
-      </div>
-      <div class="clip-controls">
-        <label class="ctl">
-          <span>Vibrance <small class="vib-label">${Math.round(clip.vibrance*100)}%</small></span>
-          <input type="range" class="ctl-vibrance" min="50" max="200" step="5" value="${Math.round(clip.vibrance*100)}">
-        </label>
-        <label class="ctl fps">
-          <span>Frame rate</span>
-          <select class="ctl-fps">
-            <option value="default">Default (settings)</option>
-            <option value="source">Source (unchanged)</option>
-            <option value="60">60 fps</option>
-            <option value="48">48 fps</option>
-            <option value="30">30 fps</option>
-          </select>
-        </label>
-        <label class="ctl vol">
-          <span>Volume boost</span>
-          <select class="ctl-volume">
-            <option value="default">Default (settings)</option>
-            <option value="none">None</option>
-            <option value="low">Low (+3 dB)</option>
-            <option value="medium">Medium (+6 dB)</option>
-            <option value="high">High (+10 dB)</option>
-          </select>
-        </label>
-        <label class="ctl">
-          <span>Stretch to 16:9</span>
-          <select class="ctl-stretch">
-            <option value="default">Use settings</option>
-            <option value="on">On</option>
-            <option value="off">Off</option>
-          </select>
-        </label>
-      </div>
-      <div class="done-row">
-        <select class="clip-export-preset" aria-label="Export preset">
-          <option value="">Export with settings</option>
-          <option value="smart">20 MB · Smart</option>
-          <option value="best">20 MB · Best Quality</option>
-          <option value="fast">20 MB · Fast</option>
-        </select>
-        <select class="done-mode" aria-label="After editing">
-          <option value="process">Process</option>
-          <option value="process_send">Process &amp; send</option>
-        </select>
-        <button class="btn primary done-btn" title="Finish this clip (Ctrl+Enter)">DONE <svg class="ic" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5"/></svg></button>
+        <aside class="clip-rail">
+          <div class="rail-block">
+            <div class="clip-controls">
+              <label class="ctl">
+                <span>Vibrance <small class="vib-label">${Math.round(clip.vibrance * 100)}%</small><span class="changed-dot hidden"></span></span>
+                <input type="range" class="ctl-vibrance" min="50" max="200" step="5" value="${Math.round(clip.vibrance * 100)}">
+              </label>
+              <label class="ctl fps">
+                <span>Frame rate <span class="changed-dot hidden"></span></span>
+                <select class="ctl-fps">
+                  <option value="default">Default (settings)</option>
+                  <option value="source">Source (unchanged)</option>
+                  <option value="60">60 fps</option>
+                  <option value="48">48 fps</option>
+                  <option value="30">30 fps</option>
+                </select>
+              </label>
+              <label class="ctl vol">
+                <span>Volume boost <span class="changed-dot hidden"></span></span>
+                <select class="ctl-volume">
+                  <option value="default">Default (settings)</option>
+                  <option value="none">None</option>
+                  <option value="low">Low (+3 dB)</option>
+                  <option value="medium">Medium (+6 dB)</option>
+                  <option value="high">High (+10 dB)</option>
+                </select>
+              </label>
+              <label class="ctl">
+                <span>Stretch to 16:9 <span class="changed-dot hidden"></span></span>
+                <select class="ctl-stretch">
+                  <option value="default">Use settings</option>
+                  <option value="on">On</option>
+                  <option value="off">Off</option>
+                </select>
+              </label>
+            </div>
+            <button type="button" class="btn ghost small ctl-reset hidden">Reset to settings</button>
+          </div>
+          <div class="rail-block">
+            <label class="ctl caption-ctl">
+              <span>Title / caption <small>optional</small></span>
+              <input type="text" class="clip-caption" maxlength="1000" placeholder="Message posted with the clip" value="${escapeHtml(clip.caption || "")}">
+            </label>
+          </div>
+          <div class="rail-block done-row">
+            <select class="clip-export-preset" aria-label="Export preset">
+              <option value="">Export with settings</option>
+              <option value="smart">20 MB · Smart</option>
+              <option value="best">20 MB · Best Quality</option>
+              <option value="fast">20 MB · Fast</option>
+            </select>
+            <select class="done-mode" aria-label="After editing">
+              <option value="process">Process</option>
+              <option value="process_send">Process &amp; send</option>
+            </select>
+            <button class="btn primary done-btn" title="Finish this clip (Ctrl+Enter)">DONE <svg class="ic" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5"/></svg></button>
+          </div>
+        </aside>
       </div>
     `;
 
@@ -688,6 +772,7 @@
     const playBtn = card.querySelector(".tl-play");
     const loopBtn = card.querySelector(".tl-loop");
     const previewStatus = card.querySelector(".preview-status");
+
     function updatePreview() {
       video.classList.toggle("stretch-preview", effectiveStretch(clip));
       video.style.filter = clip.vibrance !== 1 ? `saturate(${clip.vibrance})` : "";
@@ -703,7 +788,6 @@
       updatePreview();
     });
 
-    // filmstrip background (loaded async; failure is non-fatal)
     const filmImg = new Image();
     filmImg.onload = () => { card.querySelector(".tl-film").style.backgroundImage = `url(${filmImg.src})`; };
     filmImg.src = `/api/filmstrip/${encodeURIComponent(clip.filename)}`;
@@ -711,7 +795,35 @@
     const pct = (t) => (dur ? Math.max(0, Math.min(100, (t / dur) * 100)) : 0);
     const sortedSegs = () => [...clip.segments].sort((a, b) => a.start - b.start);
 
-    // clamp + apply one segment edge, keeping segments inside their neighbours
+    // ---------- undo / redo (E3) ----------
+    function snapshot() {
+      return clip.segments.map((s) => ({ id: s.id, start: s.start, end: s.end }));
+    }
+    function pushUndo() {
+      clip._undo = clip._undo || [];
+      clip._undo.push(snapshot());
+      if (clip._undo.length > 50) clip._undo.shift();
+      clip._redo = [];
+    }
+    function undo() {
+      if (!clip._undo?.length) return;
+      clip._redo = clip._redo || [];
+      clip._redo.push(snapshot());
+      clip.segments = clip._undo.pop();
+      clip.activeSegId = clip.segments[0]?.id || null;
+      renderEditor();
+      queuePrediction(clip);
+    }
+    function redo() {
+      if (!clip._redo?.length) return;
+      clip._undo = clip._undo || [];
+      clip._undo.push(snapshot());
+      clip.segments = clip._redo.pop();
+      clip.activeSegId = clip.segments[0]?.id || null;
+      renderEditor();
+      queuePrediction(clip);
+    }
+
     function setEdge(sid, edge, value) {
       const seg = clip.segments.find((s) => s.id === sid);
       if (!seg) return;
@@ -723,7 +835,7 @@
       } else {
         seg.end = Math.min(next ? next.start : dur, Math.max(value, seg.start + frame));
       }
-      try { video.currentTime = edge === "start" ? seg.start : seg.end; } catch {}
+      try { video.currentTime = edge === "start" ? seg.start : seg.end; } catch { /* ignore */ }
     }
 
     function setActive(sid) {
@@ -734,13 +846,13 @@
     }
 
     function deleteSeg(sid) {
+      pushUndo();
       clip.segments = clip.segments.filter((s) => s.id !== sid);
       if (clip.activeSegId === sid) clip.activeSegId = clip.segments[0] ? clip.segments[0].id : null;
       renderEditor();
+      queuePrediction(clip);
     }
 
-    // A new segment always lives inside one gap; it never overlaps an
-    // existing segment, so adding one is deterministic.
     function gapContaining(t) {
       let lo = 0;
       for (const s of sortedSegs()) {
@@ -759,11 +871,13 @@
       const [lo, hi] = gap;
       const start = Math.max(t0, lo), end = Math.min(t1, hi);
       if (end - start < frame) { toast("No room for a new segment here", "info"); return null; }
+      pushUndo();
       const seg = { id: uid(), start, end };
       clip.segments.push(seg);
       clip.activeSegId = seg.id;
-      try { video.currentTime = start; } catch {}
+      try { video.currentTime = start; } catch { /* ignore */ }
       renderEditor();
+      queuePrediction(clip);
       return seg;
     }
 
@@ -776,14 +890,36 @@
         toast("Too close to the segment edge — drag the edge, or step the playhead", "info");
         return;
       }
+      pushUndo();
       const right = { id: uid(), start: t, end: seg.end };
       seg.end = t;
       clip.segments.push(right);
       clip.activeSegId = right.id;
       renderEditor();
+      queuePrediction(clip);
     }
 
-    // visual-only refresh (positions, gaps, readout, badge) - used during drag
+    function moveActive(deltaSec, resizeOnly) {
+      const seg = clip.segments.find((s) => s.id === clip.activeSegId);
+      if (!seg) return;
+      const segs = sortedSegs();
+      const idx = segs.indexOf(seg);
+      const prev = segs[idx - 1], next = segs[idx + 1];
+      pushUndo();
+      if (resizeOnly) {
+        seg.end = Math.min(next ? next.start : dur, Math.max(seg.start + frame, seg.end + deltaSec));
+      } else {
+        const width = seg.end - seg.start;
+        const lo = prev ? prev.end : 0;
+        const hi = next ? next.start : dur;
+        const start = Math.max(lo, Math.min(hi - width, seg.start + deltaSec));
+        seg.start = start;
+        seg.end = start + width;
+      }
+      renderEditor();
+      queuePrediction(clip);
+    }
+
     function layoutEditor() {
       card.querySelectorAll(".tl-seg").forEach((el) => {
         const s = clip.segments.find((x) => x.id === el.dataset.sid);
@@ -810,21 +946,17 @@
       const kept = clip.segments.reduce((a, s) => a + (s.end - s.start), 0);
       card.querySelector(".keep-readout").textContent = `Keep ${fmtTime(kept)} of ${fmtTime(dur)}`;
       card.querySelector(".done-btn").disabled = !clip.segments.length || !!clip.submitting;
-      const pm = predictMode(clip);
-      const badge = card.querySelector(".cut-badge");
-      badge.textContent = pm.label;
-      badge.className = `cut-badge ${pm.cls}`;
       updatePlayheadIdx();
     }
 
-    // full rebuild of segment blocks + segment list, then re-bind events
     function renderEditor() {
-      card.querySelector(".tl-segs").innerHTML = clip.segments.map((s) => `
+      card.querySelector(".tl-segs").innerHTML = clip.segments.map((s, i) => `
         <div class="tl-seg ${s.id === clip.activeSegId ? "active" : ""}" data-sid="${s.id}"
+             tabindex="0" role="button" aria-label="Segment ${i + 1}, ${fmtTime(s.start)} to ${fmtTime(s.end)}"
              style="left:${pct(s.start)}%;width:${pct(s.end) - pct(s.start)}%">
           <div class="tl-seg-h tl-seg-h-l"></div>
           <div class="tl-seg-h tl-seg-h-r"></div>
-          <button class="tl-seg-del" title="Delete segment"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+          <button class="tl-seg-del" title="Delete segment" aria-label="Delete segment"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </div>`).join("");
       card.querySelector(".seg-list").innerHTML = clip.segments.length === 0 ? `
         <div class="seg-empty muted small">Drag across the timeline or press + to add a segment.</div>` : sortedSegs().map((s, i) => `
@@ -832,18 +964,18 @@
           <span class="seg-tag">${i + 1}</span>
           <span class="seg-fields">
             <label>In
-              <button class="seg-step" data-edge="start" data-dir="-1" title="-1 frame"><svg class="ic" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button>
-              <input class="seg-in" value="${fmtTime(s.start, 3)}">
-              <button class="seg-step" data-edge="start" data-dir="1" title="+1 frame"><svg class="ic" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
+              <button class="seg-step" data-edge="start" data-dir="-1" title="-1 frame">${IC_CHEV_L}</button>
+              <input class="seg-in" value="${fmtTime(s.start, 3)}" aria-label="Segment ${i + 1} in point">
+              <button class="seg-step" data-edge="start" data-dir="1" title="+1 frame">${IC_CHEV_R}</button>
             </label>
             <label>Out
-              <button class="seg-step" data-edge="end" data-dir="-1" title="-1 frame"><svg class="ic" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button>
-              <input class="seg-out" value="${fmtTime(s.end, 3)}">
-              <button class="seg-step" data-edge="end" data-dir="1" title="+1 frame"><svg class="ic" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
+              <button class="seg-step" data-edge="end" data-dir="-1" title="-1 frame">${IC_CHEV_L}</button>
+              <input class="seg-out" value="${fmtTime(s.end, 3)}" aria-label="Segment ${i + 1} out point">
+              <button class="seg-step" data-edge="end" data-dir="1" title="+1 frame">${IC_CHEV_R}</button>
             </label>
           </span>
           <span class="seg-len muted small"></span>
-          <button class="btn ghost icon seg-del-row" title="Delete segment"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+          <button class="btn ghost icon seg-del-row" title="Delete segment" aria-label="Delete segment"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </div>`).join("");
       bindEditorEvents();
       layoutEditor();
@@ -851,7 +983,16 @@
 
     function bindEditorEvents() {
       card.querySelectorAll(".tl-seg-del").forEach((button) => {
-        button.onclick = () => deleteSeg(button.closest(".tl-seg").dataset.sid);
+        button.onclick = (e) => { e.stopPropagation(); deleteSeg(button.closest(".tl-seg").dataset.sid); };
+      });
+      card.querySelectorAll(".tl-seg").forEach((el) => {
+        el.addEventListener("focus", () => setActive(el.dataset.sid));
+        el.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setActive(el.dataset.sid); }
+          if (e.key === "Delete" || e.key === "Backspace") {
+            e.preventDefault(); deleteSeg(el.dataset.sid);
+          }
+        });
       });
       card.querySelectorAll(".seg-row").forEach((row) => {
         const sid = row.dataset.sid;
@@ -861,10 +1002,12 @@
           const input = row.querySelector(selector);
           input.addEventListener("change", () => {
             const t = parseTimecode(input.value);
-            if (t != null) setEdge(sid, edge, t);
+            if (t != null) { pushUndo(); setEdge(sid, edge, t); }
             else toast("Enter seconds or a time such as 1:05.25", "info");
-            input.value = fmtTime(clip.segments.find((s) => s.id === sid)[edge], 3);
+            const seg = clip.segments.find((s) => s.id === sid);
+            if (seg) input.value = fmtTime(seg[edge], 3);
             layoutEditor();
+            queuePrediction(clip);
           });
           input.addEventListener("keydown", (e) => {
             if (e.key === "Enter" && !e.ctrlKey && !e.metaKey) input.blur();
@@ -874,8 +1017,10 @@
           b.onclick = () => {
             const s = clip.segments.find((x) => x.id === sid);
             if (!s) return;
+            pushUndo();
             setEdge(sid, b.dataset.edge, s[b.dataset.edge] + Number(b.dataset.dir) * frame);
             layoutEditor();
+            queuePrediction(clip);
           };
         });
         row.querySelector(".seg-del-row").onclick = () => deleteSeg(sid);
@@ -895,17 +1040,19 @@
       const handle = e.target.closest(".tl-seg-h");
       const edge = handle && (handle.classList.contains("tl-seg-h-l") ? "start" : "end");
       if (sid) setActive(sid);
-      drag = { pointer: e.pointerId, x: e.clientX, start: t, sid, edge, gap: sid ? null : gapContaining(t) };
+      if (edge) pushUndo();
+      drag = { pointer: e.pointerId, x: e.clientX, start: t, sid, edge, gap: sid ? null : gapContaining(t), moved: false };
       timeline.setPointerCapture(e.pointerId);
       if (edge) video.pause();
     });
     timeline.addEventListener("pointermove", (e) => {
       if (drag?.pointer !== e.pointerId) return;
       const t = timelineTime(e);
+      if (Math.abs(e.clientX - drag.x) >= 4) drag.moved = true;
       if (drag.edge) {
         setEdge(drag.sid, drag.edge, t);
         layoutEditor();
-      } else if (drag.gap && Math.abs(e.clientX - drag.x) >= 6) {
+      } else if (drag.gap && drag.moved) {
         const [lo, hi] = drag.gap;
         const start = Math.max(lo, Math.min(drag.start, t));
         const end = Math.min(hi, Math.max(drag.start, t));
@@ -920,17 +1067,25 @@
       if (drag?.pointer !== e.pointerId) return;
       const t = timelineTime(e);
       if (!drag.edge) {
-        if (drag.gap && Math.abs(e.clientX - drag.x) >= 6) {
+        if (drag.gap && drag.moved) {
           const [lo, hi] = drag.gap;
           addSegmentRange(drag.start, Math.max(lo, Math.min(hi, t)));
         } else {
           video.currentTime = t;
         }
+      } else {
+        queuePrediction(clip);
       }
     });
     timeline.addEventListener("lostpointercapture", () => {
       drag = null;
       ghost.style.display = "none";
+    });
+    // Double-click empty timeline = add a keep-segment there (README shortcut).
+    timeline.addEventListener("dblclick", (e) => {
+      if (e.target.closest(".tl-seg")) return;
+      const t = timelineTime(e);
+      if (gapContaining(t) !== null) addSegmentRange(t, t + 4);
     });
 
     // playback + loop-preview
@@ -954,16 +1109,9 @@
       cancelAnimationFrame(loopFrame);
     }
     loopBtn.onclick = () => {
-      if (looping) {
-        stopLoop();
-        video.pause();
-        return;
-      }
+      if (looping) { stopLoop(); video.pause(); return; }
       const segs = sortedSegs();
-      if (!segs.length) {
-        toast("Add a keep-segment first", "info");
-        return;
-      }
+      if (!segs.length) { toast("Add a keep-segment first", "info"); return; }
       looping = true;
       loopIdx = 0;
       loopBtn.classList.add("on");
@@ -987,9 +1135,7 @@
       if (!video.seeking && video.currentTime >= segs[loopIdx].end) advanceLoop();
       if (looping) loopFrame = requestAnimationFrame(tickLoop);
     }
-    video.addEventListener("play", () => {
-      if (looping) loopFrame = requestAnimationFrame(tickLoop);
-    });
+    video.addEventListener("play", () => { if (looping) loopFrame = requestAnimationFrame(tickLoop); });
     video.addEventListener("pause", () => cancelAnimationFrame(loopFrame));
     video.addEventListener("ended", () => {
       if (!looping) return;
@@ -1003,7 +1149,6 @@
       if (i >= 0) { playheadIdx.textContent = i + 1; playheadIdx.style.display = ""; }
       else { playheadIdx.style.display = "none"; }
     }
-
     video.addEventListener("timeupdate", () => {
       clip.playhead = video.currentTime;
       playheadTime.textContent = fmtTime(video.currentTime, 3);
@@ -1011,15 +1156,123 @@
       updatePlayheadIdx();
     });
 
-    // keyboard control hooks (consumed by the global keydown handler)
+    // ---------- badge + size readout (C2b / F1) ----------
+    function renderPrediction() {
+      const badge = card.querySelector(".cut-badge");
+      const warn = card.querySelector(".cut-warning");
+      const sizeEl = card.querySelector(".size-readout");
+      const hint = card.querySelector(".cut-hint");
+      if (!badge) return;
+      if (clip.predictionState === "pending") {
+        badge.hidden = false;
+        badge.className = "cut-badge pending";
+        badge.textContent = "…";
+        warn.classList.add("hidden");
+        hint.classList.add("hidden");
+        sizeEl.textContent = "";
+        return;
+      }
+      const p = clip.prediction;
+      if (clip.predictionState !== "ok" || !p) {
+        badge.hidden = true;      // never show a guessed state
+        warn.classList.add("hidden");
+        hint.classList.add("hidden");
+        sizeEl.textContent = "";
+        return;
+      }
+      hint.classList.toggle("hidden", p.mode !== "STREAM_COPY_CUT");
+      const [label, cls] = CUT_LABELS[p.mode] || ["…", ""];
+      badge.hidden = false;
+      badge.textContent = label;
+      badge.className = `cut-badge ${cls}`;
+      const early = p.mode === "STREAM_COPY_CUT" && (p.keyframe_offset_s || 0) > 0.05;
+      warn.classList.toggle("hidden", !early);
+      if (early) {
+        warn.querySelector(".cut-warning-text").textContent =
+          `starts up to ${p.keyframe_offset_s.toFixed(2)} s early`;
+      }
+      if (p.target_mb > 0 && p.predicted_mb != null) {
+        sizeEl.textContent = p.fits
+          ? `~${fmtMb(p.predicted_mb)} MB · fits ${p.target_mb} MB`
+          : `~${fmtMb(p.predicted_mb)} MB · over ${p.target_mb} MB → will re-encode`;
+        sizeEl.classList.toggle("over", !p.fits);
+      } else if (p.predicted_mb != null) {
+        sizeEl.textContent = `~${fmtMb(p.predicted_mb)} MB · no size cap`;
+        sizeEl.classList.remove("over");
+      } else {
+        sizeEl.textContent = "no size cap";
+        sizeEl.classList.remove("over");
+      }
+    }
+    card.querySelector(".make-exact").onclick = () => {
+      clip.frameAccurate = true;
+      queuePrediction(clip);
+    };
+    card.querySelector(".cut-hint-docs").onclick = () => openDocs();
+
+    // ---------- per-clip controls + changed markers (S5) ----------
+    function globalFor(which) {
+      const cfg = state.config || {};
+      if (which === "vibrance") return Number(cfg.vibrance ?? 1.0);
+      if (which === "fps") return String(cfg.fpsMode ?? "auto");
+      if (which === "volume") return String(cfg.volumeBoost ?? "none");
+      if (which === "stretch") return !!cfg.stretch;
+      return null;
+    }
+    function syncControlMarkers() {
+      const rows = [
+        [".ctl-vibrance", "vibrance"],
+        [".ctl-fps", "fps"],
+        [".ctl-volume", "volume"],
+        [".ctl-stretch", "stretch"],
+      ];
+      let any = false;
+      for (const [sel, key] of rows) {
+        const input = card.querySelector(sel);
+        const ctl = input.closest(".ctl");
+        const dot = ctl.querySelector(".changed-dot");
+        let changed;
+        if (key === "vibrance") changed = Math.abs(clip.vibrance - globalFor("vibrance")) > 0.001;
+        else if (key === "fps") changed = (clip.fpsOverride || "default") !== "default";
+        else if (key === "volume") changed = (clip.volumeOverride || "default") !== "default";
+        else changed = (clip.stretch || "default") !== "default";
+        any = any || changed;
+        dot.classList.toggle("hidden", !changed);
+        if (changed) dot.title = `Overrides the settings value (${globalFor(key)})`;
+        ctl.classList.toggle("changed", changed);
+      }
+      card.querySelector(".ctl-reset").classList.toggle("hidden", !any);
+    }
+    card.querySelector(".ctl-reset").onclick = () => {
+      clip.vibrance = globalFor("vibrance");
+      clip.fpsOverride = "default";
+      clip.volumeOverride = "default";
+      clip.stretch = "default";
+      card.querySelector(".ctl-vibrance").value = Math.round(clip.vibrance * 100);
+      card.querySelector(".vib-label").textContent = `${Math.round(clip.vibrance * 100)}%`;
+      card.querySelector(".ctl-fps").value = "default";
+      card.querySelector(".ctl-volume").value = "default";
+      card.querySelector(".ctl-stretch").value = "default";
+      syncControlMarkers();
+      updatePreview();
+      layoutEditor();
+      queuePrediction(clip);
+    };
+
     clip._ctl = {
       playPause,
       addSegment: addSegmentAtPlayhead,
-      refresh: () => { updatePreview(); layoutEditor(); },
-      step: (frames) => { video.pause(); try { video.currentTime = Math.max(0, Math.min(dur, video.currentTime + frames * frame)); } catch {} },
-      stepSec: (d) => { video.pause(); try { video.currentTime = Math.max(0, Math.min(dur, video.currentTime + d)); } catch {} },
-      setIn: () => { if (clip.activeSegId) { setEdge(clip.activeSegId, "start", video.currentTime); renderEditor(); } },
-      setOut: () => { if (clip.activeSegId) { setEdge(clip.activeSegId, "end", video.currentTime); renderEditor(); } },
+      refresh: () => { updatePreview(); layoutEditor(); syncControlMarkers(); },
+      renderPrediction,
+      rerender: renderEditor,
+      undo,
+      redo,
+      moveActive,
+      step: (frames) => { video.pause(); try { video.currentTime = Math.max(0, Math.min(dur, video.currentTime + frames * frame)); } catch { /* ignore */ } },
+      stepSec: (d) => { video.pause(); try { video.currentTime = Math.max(0, Math.min(dur, video.currentTime + d)); } catch { /* ignore */ } },
+      setIn: () => { if (clip.activeSegId) { pushUndo(); setEdge(clip.activeSegId, "start", video.currentTime); renderEditor(); queuePrediction(clip); } },
+      setOut: () => { if (clip.activeSegId) { pushUndo(); setEdge(clip.activeSegId, "end", video.currentTime); renderEditor(); queuePrediction(clip); } },
+      cutFrame: frame,
     };
 
     // controls
@@ -1030,20 +1283,26 @@
       clip.vibrance = vibSlider.value / 100;
       vibLabel.textContent = `${vibSlider.value}%`;
       updatePreview();
-      layoutEditor();
+      syncControlMarkers();
     });
+    vibSlider.addEventListener("change", () => { layoutEditor(); queuePrediction(clip); });
     const fpsSel = card.querySelector(".ctl-fps");
     fpsSel.value = clip.fpsOverride || "default";
-    fpsSel.addEventListener("change", () => { clip.fpsOverride = fpsSel.value; layoutEditor(); });
+    fpsSel.addEventListener("change", () => { clip.fpsOverride = fpsSel.value; syncControlMarkers(); layoutEditor(); queuePrediction(clip); });
     const volSel = card.querySelector(".ctl-volume");
     volSel.value = clip.volumeOverride || "default";
-    volSel.addEventListener("change", () => { clip.volumeOverride = volSel.value; layoutEditor(); });
+    volSel.addEventListener("change", () => { clip.volumeOverride = volSel.value; syncControlMarkers(); layoutEditor(); queuePrediction(clip); });
     const stretchSel = card.querySelector(".ctl-stretch");
     stretchSel.value = clip.stretch;
     stretchSel.addEventListener("change", () => {
       clip.stretch = stretchSel.value;
+      syncControlMarkers();
       clip._ctl.refresh();
+      queuePrediction(clip);
     });
+
+    const captionInput = card.querySelector(".clip-caption");
+    captionInput.addEventListener("input", () => { clip.caption = captionInput.value; });
 
     // DONE row
     const exportSel = card.querySelector(".clip-export-preset");
@@ -1051,23 +1310,31 @@
     exportSel.addEventListener("change", () => {
       clip.exportPreset = exportSel.value;
       clip._ctl.refresh();
+      queuePrediction(clip);
     });
     const doneSel = card.querySelector(".done-mode");
     doneSel.value = clip.doneMode || "process";
     doneSel.addEventListener("change", () => { clip.doneMode = doneSel.value; });
     card.querySelector(".done-btn").onclick = () => doneClip(clip);
-
     card.querySelector(".clip-remove").onclick = () => discardEditing();
 
     updatePreview();
     renderEditor();
+    syncControlMarkers();
+    renderPrediction();
+    queuePrediction(clip);
     return card;
   }
 
-  function escapeHtml(s) {
-    return String(s).replace(/[&<>"']/g, (c) => ({
-      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-    })[c]);
+  function parseTimecode(s) {
+    const values = String(s).trim().split(":");
+    if (values.some((v) => !/^\d+(\.\d+)?$/.test(v))) return null;
+    const parts = values.map(Number);
+    if (parts.some((v) => !Number.isFinite(v))) return null;
+    if (parts.length === 1) return parts[0];
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return null;
   }
 
   // ---------- jobs / processing panel ----------
@@ -1104,19 +1371,10 @@
     const btn = $("#editor-slot .done-btn");
     clip.submitting = true;
     if (btn) { btn.disabled = true; btn.textContent = "Starting…"; }
-    const opts = { ...DISCORD_PRESETS[clip.exportPreset],
-      vibrance: clip.vibrance, stretch: effectiveStretch(clip) };
-    if (clip.fpsOverride && clip.fpsOverride !== "default") opts.fpsMode = clip.fpsOverride;
-    if (clip.volumeOverride && clip.volumeOverride !== "default") opts.volumeBoost = clip.volumeOverride;
-    const item = {
-      filename: clip.filename,
-      segments: [...clip.segments].sort((a, b) => a.start - b.start)
-        .map((s) => ({ start: s.start, end: s.end })),
-      opts,
-    };
+    const item = clipItem(clip);
     ensureNotifyPermission();
     try {
-      const r = await fetch("/api/process", {
+      const r = await apiFetch("/api/process", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ items: [item] }),
@@ -1126,9 +1384,9 @@
         id: r.job_id, label: clip.file?.name || clip.filename,
         uploadFilename: clip.filename,
         status: "queued", stage: "queued", progress: 0, done: 0, total: 1,
-        outputs: [], errors: [], details: null, summaries: [],
-        autoSend: clip.doneMode === "process_send", sent: false,
-        startedAt: Date.now(),
+        outputs: [], errors: [], details: null, summaries: [], captions: {},
+        autoSend: clip.doneMode === "process_send", caption: clip.caption || "",
+        sent: false, startedAt: Date.now(),
       });
       state.editing = null;
       loadNextIntoEditor();
@@ -1139,7 +1397,7 @@
       if (btn) btn.innerHTML = "DONE " + IC_CHECK;
     } finally {
       clip.submitting = false;
-      clip._ctl.refresh();
+      clip._ctl?.refresh();
     }
   }
 
@@ -1167,6 +1425,7 @@
         status: d.status, stage: d.stage, progress: d.progress || 0,
         done: d.done, total: d.total, outputs: d.outputs || [],
         errors: d.errors || [], details: d.details, summaries: d.summaries || [],
+        captions: d.captions || {},
       });
       if (!wasFinished && (d.status === "done" || d.status === "cancelled")) {
         onJobFinished(j);
@@ -1175,7 +1434,7 @@
   }
 
   function onJobFinished(j) {
-    refreshOutputs();
+    refreshOutputs(true);
     if (j.status === "cancelled") { toast(`${j.label}: cancelled`, "info"); return; }
     if (j.errors.length) {
       toast(`${j.label}: failed - ${j.errors.length} error(s)`, "err");
@@ -1186,19 +1445,17 @@
     toast(`Clip ready: ${out}`, "ok");
     notify("Clip Creator", `Clip ready: ${out}`);
     playDoneSound();
-    // the source upload is no longer needed once the job has finished
-    if (j.uploadFilename) {
-      fetch(`/api/upload/${encodeURIComponent(j.uploadFilename)}`, { method: "DELETE" }).catch(() => {});
-    }
+    // F3: the source upload is retained (retainUploadsDays) so the clip can be
+    // edited again. No auto-delete here.
     if (j.autoSend && j.outputs.length && !j.sent) {
       j.sent = true;
-      sendBatch(j.outputs);
+      sendFiles(j.outputs, j.caption || "", { auto: true });
     }
   }
 
   async function cancelJob(id) {
     try {
-      await fetch(`/api/job/${id}/cancel`, { method: "POST" });
+      await apiFetch(`/api/job/${id}/cancel`, { method: "POST" });
       toast("Cancelling job…", "info");
     } catch {
       toast("Cancel request failed", "err");
@@ -1211,6 +1468,39 @@
     renderEditorSlot();
   }
 
+  // F3: re-open a finished job's source clips in the editor.
+  async function editAgain(id) {
+    try {
+      const r = await apiFetch(`/api/job/${id}/reopen`, { method: "POST" });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+      for (const item of data.items) {
+        const clip = newClip(item.filename);
+        clip.filename = item.filename;
+        clip.info = item.info || null;
+        if (!clip.info) throw new Error("could not read the retained upload");
+        clip.segments = (item.segments || []).map((s) => ({ id: uid(), start: s.start, end: s.end }));
+        clip.activeSegId = clip.segments[0]?.id || null;
+        const o = item.opts || {};
+        if (o.vibrance != null) clip.vibrance = o.vibrance;
+        if (o.stretch != null) clip.stretch = o.stretch ? "on" : "off";
+        if (o.fpsMode) clip.fpsOverride = o.fpsMode;
+        if (o.volumeBoost) clip.volumeOverride = o.volumeBoost;
+        if (o.frameAccurateCut) clip.frameAccurate = true;
+        if (item.caption) clip.caption = item.caption;
+        if (state.editing) state.pending.unshift(state.editing);
+        state.editing = clip;
+        renderQueue();
+        renderEditorSlot();
+        updateChrome();
+      }
+      toast("Clip re-opened in the editor", "ok");
+      closeModal("job-modal");
+    } catch (e) {
+      toast(`Cannot re-edit: ${e.message}`, "err");
+    }
+  }
+
   function jobEta(j) {
     const p = j.progress || 0;
     if (p < 0.05 || p >= 0.99 || !j.startedAt) return "";
@@ -1220,10 +1510,11 @@
   }
 
   function jobTimingLine(j) {
-    if (!j.startedAt) return "";
+    if (!j.startedAt) return j.restored ? "restored" : "";
     const parts = [`${fmtDuration((Date.now() - j.startedAt) / 1000)} elapsed`];
     const eta = jobEta(j);
     if (eta) parts.push(eta);
+    if (j.restored) parts.push("restored");
     return parts.join(" · ");
   }
 
@@ -1263,7 +1554,7 @@
       const cached = jobRowCache.get(j.id);
       if (cached && cached.sig === sig) {
         const t = cached.el.querySelector(".job-row-timing");
-        if (t) t.textContent = jobTimingLine(j);  // elapsed clock, cheap text update
+        if (t) t.textContent = jobTimingLine(j);
         list.appendChild(cached.el);
         continue;
       }
@@ -1278,14 +1569,12 @@
     updateChrome();
   }
 
-  // fingerprint of what the row shows - re-renders only when something visible
-  // changes. progress is bucketed to 5% steps on purpose.
   function jobRowSig(j) {
     return [
       j.status, j.stage, Math.round((j.progress || 0) * 20), j.done, j.total,
       (j.errors || []).length, (j.outputs || []).join(","), j.label,
       j.details ? JSON.stringify(j.details) : "",
-      (j.summaries || []).length,
+      (j.summaries || []).length, j.restored ? "r" : "",
     ].join("|");
   }
 
@@ -1327,31 +1616,95 @@
     } else {
       if (j.outputs.length && !failed) {
         actions.appendChild(mkBtn("Re-send", "ghost", () => promptSend(j.outputs[0])));
+        actions.appendChild(mkBtn("Edit again", "ghost", () => editAgain(j.id)));
       }
       actions.appendChild(mkBtn("Dismiss", "ghost", () => dismissJob(j.id)));
     }
     return row;
   }
 
-  async function sendBatch(filenames) {
+  // ---------- Discord send (F2/F5) ----------
+  function renderSendList() {
+    const list = $("#send-list");
+    list.innerHTML = state.sendFiles.map((f) => `
+      <li class="send-item ${f.state}" data-name="${escapeHtml(f.name)}">
+        <span class="send-name" title="${escapeHtml(f.name)}">${escapeHtml(f.display || f.name)}</span>
+        <span class="send-state">${escapeHtml(f.state)}</span>
+      </li>`).join("");
+  }
+  function setSendState(name, state, error) {
+    const f = state.sendFiles.find((x) => x.name === name);
+    if (!f) return;
+    f.state = state;
+    if (error) f.error = error;
+    renderSendList();
+  }
+
+  async function sendFiles(names, content, opts = {}) {
+    const files = names.map((n) => ({ name: n, display: n, state: "queued" }));
+    state.sendFiles = files;
+    renderSendList();
     let ok = 0, fail = 0;
-    for (const fn of filenames) {
+    for (const f of files) {
+      setSendState(f.name, "uploading");
       try {
-        const r = await fetch("/api/discord", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ filename: fn, content: "" }),
+        const r = await apiFetch("/api/discord", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ filename: f.name, content }),
         }).then((x) => x.json());
         if (r.error) throw new Error(typeof r.error === "string" ? r.error : JSON.stringify(r.error));
         ok++;
+        setSendState(f.name, "sent");
       } catch (e) {
         fail++;
-        toast(`Send failed for ${fn}: ${e.message}`, "err");
+        setSendState(f.name, "failed", e.message);
+        if (!opts.auto) toast(`Send failed for ${f.name}: ${e.message}`, "err");
       }
     }
-    if (ok && !fail) toast(`Sent ${ok} clip(s) to Discord`, "ok");
-    else if (ok) toast(`Sent ${ok}, failed ${fail}`, "warn");
+    if (opts.auto) {
+      if (ok && !fail) toast(`Sent ${ok} clip(s) to Discord`, "ok");
+      else if (ok) toast(`Sent ${ok}, failed ${fail}`, "warn");
+    } else if (ok && !fail) {
+      toast(`Sent ${ok} clip(s) to Discord`, "ok");
+      closeModal("send-modal");
+    } else if (ok) {
+      toast(`Sent ${ok}, failed ${fail}`, "warn");
+    }
+    return { ok, fail };
   }
+
+  let pendingSend = null;
+  function promptSend(filename, caption = "") {
+    const names = Array.isArray(filename) ? filename : [filename];
+    state.sendFiles = names.map((n) => ({ name: n, display: n, state: "queued" }));
+    pendingSend = names;
+    const mode = state.config?.discordMode || "webhook";
+    const target = mode === "webhook"
+      ? `via webhook${state.config?.discordWebhook ? "" : " (not configured)"}`
+      : `to channel ${state.config?.discordChannelId || "(none)"}`;
+    $("#send-target").textContent = `${names.length} clip(s) → Discord ${target}`;
+    $("#send-content").value = caption || "";
+    renderSendList();
+    openModal("send-modal");
+  }
+  $("#btn-send-confirm").onclick = async () => {
+    if (!pendingSend || !pendingSend.length) return;
+    const content = $("#send-content").value;
+    const btn = $("#btn-send-confirm");
+    btn.disabled = true; btn.textContent = "Sending…";
+    try {
+      await sendFiles(pendingSend, content);
+    } finally {
+      btn.disabled = false; btn.textContent = "Send";
+      pendingSend = null;
+    }
+  };
+
+  $("#btn-send-selected").onclick = () => {
+    const names = getSelectedOutputs();
+    if (!names.length) { toast("Select clips to send", "info"); return; }
+    promptSend(names);
+  };
 
   // ---------- job detail modal ----------
   async function openJobDetail(jobId) {
@@ -1402,104 +1755,172 @@
     toast(ok ? "Log copied to clipboard" : "Copy failed", ok ? "ok" : "err");
   };
 
-  function sortOutputItems(items) {
-    const c = [...items];
-    const mode = state.outputSort;
-    if (mode === "oldest") c.sort((a, b) => a.mtime - b.mtime);
-    else if (mode === "name") c.sort((a, b) => a.filename.localeCompare(b.filename));
-    else if (mode === "size") c.sort((a, b) => b.size - a.size);
-    else c.sort((a, b) => b.mtime - a.mtime);
-    return c;
-  }
-
+  // ---------- output drawer (F4) ----------
   function getSelectedOutputs() {
     return $$("#output-list .out-check:checked").map((cb) => cb.value);
   }
 
-  async function refreshOutputs() {
+  function dateGroup(mtime) {
+    const d = new Date(mtime * 1000);
+    const now = new Date();
+    const same = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+    if (same(d, now)) return "Today";
+    const y = new Date(now); y.setDate(now.getDate() - 1);
+    if (same(d, y)) return "Yesterday";
+    return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+
+  async function refreshOutputs(reset = true) {
     const list = $("#output-list");
-    list.innerHTML = `<div class="muted small">Loading…</div>`;
+    if (reset) {
+      state.outputs = { items: [], total: 0, offset: 0, loading: false };
+      list.innerHTML = `<div class="muted small">Loading…</div>`;
+    }
+    if (state.outputs.loading) return;
+    state.outputs.loading = true;
     try {
-      const items = sortOutputItems(await fetch("/api/outputs").then((r) => r.json()));
-      if (!items.length) {
-        list.innerHTML = `<div class="muted small">No clips yet.</div>`; return;
-      }
-      const limit = effectiveTargetMb(state.config || {}) * 1_000_000;
-      list.innerHTML = "";
-      for (const it of items) {
-        const over = limit > 0 && it.size > limit;
-        const row = document.createElement("div");
-        row.className = "out-row has-check" + (over ? " over-limit" : "");
-        // still thumbnail (lazy-loaded); the real video only loads on click
-        row.innerHTML = `
-          <input type="checkbox" class="out-check" value="${escapeHtml(it.filename)}">
-          <div class="out-thumb" title="Click to play">
-            <img loading="lazy" decoding="async" alt="" src="/api/output-thumb/${encodeURIComponent(it.filename)}">
-          </div>
-          <div class="out-meta">
-            <div class="out-name" title="${escapeHtml(it.filename)}">${escapeHtml(it.filename)}</div>
-            <div class="muted small out-size">${fmtSize(it.size)}${over ? " (above current cap)" : ""}</div>
-          </div>
-          <div class="out-actions">
-            <a class="btn ghost" href="/api/output/${encodeURIComponent(it.filename)}" download>Download</a>
-            <button type="button" class="btn ghost" data-send="${escapeHtml(it.filename)}">Send</button>
-            <button type="button" class="btn ghost icon" data-del="${escapeHtml(it.filename)}" title="Delete"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
-          </div>
-        `;
-        row.querySelector(".out-thumb").onclick = (ev) => {
-          const box = ev.currentTarget;
-          box.onclick = null;
-          box.innerHTML = `<video controls autoplay preload="metadata" src="/api/output/${encodeURIComponent(it.filename)}"></video>`;
-        };
-        list.appendChild(row);
-      }
-      list.querySelectorAll("[data-send]").forEach((b) => {
-        b.onclick = () => promptSend(b.dataset.send);
+      const params = new URLSearchParams({
+        limit: String(PAGE_SIZE), offset: String(state.outputs.offset),
+        sort: state.outputSort,
       });
-      list.querySelectorAll("[data-del]").forEach((b) => {
-        b.onclick = async () => {
-          if (!await confirmAction(`Delete ${b.dataset.del}?`, "Delete clip")) return;
-          await fetch(`/api/output/${encodeURIComponent(b.dataset.del)}`, { method: "DELETE" });
-          refreshOutputs();
-        };
-      });
-    } catch (e) {
-      list.innerHTML = `<div class="muted small">Failed to load.</div>`;
+      if (state.outputQuery) params.set("q", state.outputQuery);
+      const data = await fetch(`/api/outputs?${params}`).then((r) => r.json());
+      const items = Array.isArray(data) ? data : (data.items || []);
+      state.outputs.total = Array.isArray(data) ? items.length : (data.total || 0);
+      if (reset) {
+        state.outputs.items = items;
+        list.innerHTML = "";
+      } else {
+        state.outputs.items = state.outputs.items.concat(items);
+      }
+      state.outputs.offset = state.outputs.items.length;
+      renderOutputs(reset);
+    } catch {
+      if (reset) list.innerHTML = `<div class="muted small">Failed to load.</div>`;
+    } finally {
+      state.outputs.loading = false;
     }
   }
 
-  // ---------- discord send ----------
-  let pendingSend = null;
-  function promptSend(filename) {
-    pendingSend = filename;
-    const mode = state.config?.discordMode || "webhook";
-    const target = mode === "webhook"
-      ? `via webhook${state.config?.discordWebhook ? "" : " (not configured)"}`
-      : `to channel ${state.config?.discordChannelId || "(none)"}`;
-    $("#send-target").textContent = `${filename} → Discord ${target}`;
-    $("#send-content").value = "";
-    openModal("send-modal");
-  }
-  $("#btn-send-confirm").onclick = async () => {
-    if (!pendingSend) return;
-    const content = $("#send-content").value;
-    const btn = $("#btn-send-confirm");
-    btn.disabled = true; btn.textContent = "Sending…";
-    try {
-      const r = await fetch("/api/discord", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ filename: pendingSend, content }),
-      }).then((x) => x.json());
-      if (r.error) throw new Error(typeof r.error === "string" ? r.error : JSON.stringify(r.error));
-      toast("Sent to Discord", "ok");
-      closeModal("send-modal");
-    } catch (e) {
-      toast(`Discord error: ${e.message}`, "err");
-    } finally {
-      btn.disabled = false; btn.textContent = "Send";
-      pendingSend = null;
+  function renderOutputs(append = false) {
+    const list = $("#output-list");
+    if (!append) list.innerHTML = "";
+    $("#output-count").textContent = state.outputs.total ? `(${state.outputs.total})` : "";
+    $("#btn-output-more").classList.toggle(
+      "hidden", state.outputs.items.length >= state.outputs.total);
+    if (!state.outputs.items.length) {
+      list.innerHTML = `<div class="muted small">${state.outputQuery ? "No clips match that search." : "No clips yet."}</div>`;
+      return;
     }
+    const limit = effectiveTargetMb(state.config || {}) * 1_000_000;
+    let lastGroup = null;
+    for (const it of state.outputs.items) {
+      const group = dateGroup(it.mtime);
+      if (group !== lastGroup) {
+        const h = document.createElement("div");
+        h.className = "out-group";
+        h.textContent = group;
+        list.appendChild(h);
+        lastGroup = group;
+      }
+      const over = limit > 0 && it.size > limit;
+      const row = document.createElement("div");
+      row.className = "out-row has-check" + (over ? " over-limit" : "");
+      row.innerHTML = `
+        <input type="checkbox" class="out-check" value="${escapeHtml(it.filename)}" aria-label="Select ${escapeHtml(it.display_name)}">
+        <div class="out-thumb" title="Click to play">
+          <img loading="lazy" decoding="async" alt="" src="/api/output-thumb/${encodeURIComponent(it.filename)}">
+        </div>
+        <div class="out-meta">
+          <div class="out-name" title="${escapeHtml(it.filename)}">${escapeHtml(it.display_name)}</div>
+          <div class="muted small out-size">${fmtSize(it.size)}${over ? " (above current cap)" : ""}</div>
+        </div>
+        <div class="out-actions">
+          <a class="btn ghost" href="/api/output/${encodeURIComponent(it.filename)}" download>Download</a>
+          <button type="button" class="btn ghost" data-send="${escapeHtml(it.filename)}">Send</button>
+          <button type="button" class="btn ghost" data-rename="${escapeHtml(it.filename)}" title="Rename">Rename</button>
+          <button type="button" class="btn ghost icon" data-del="${escapeHtml(it.filename)}" title="Delete" aria-label="Delete"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        </div>
+      `;
+      row.querySelector(".out-thumb").onclick = (ev) => {
+        const box = ev.currentTarget;
+        box.onclick = null;
+        box.innerHTML = `<video controls autoplay preload="metadata" src="/api/output/${encodeURIComponent(it.filename)}"></video>`;
+      };
+      list.appendChild(row);
+    }
+    list.querySelectorAll("[data-send]").forEach((b) => {
+      b.onclick = () => promptSend(b.dataset.send, lookupCaption(b.dataset.send));
+    });
+    list.querySelectorAll("[data-rename]").forEach((b) => {
+      b.onclick = async () => {
+        const cur = state.outputs.items.find((x) => x.filename === b.dataset.rename);
+        const name = window.prompt("Display name for this clip", cur?.display_name || b.dataset.rename);
+        if (name == null) return;
+        try {
+          const r = await apiFetch(`/api/output/${encodeURIComponent(b.dataset.rename)}/meta`, {
+            method: "PATCH", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ display_name: name }),
+          }).then((x) => x.json());
+          if (r.error) throw new Error(r.error);
+          toast("Renamed", "ok");
+          refreshOutputs(true);
+        } catch (e) { toast(`Rename failed: ${e.message}`, "err"); }
+      };
+    });
+    list.querySelectorAll("[data-del]").forEach((b) => {
+      b.onclick = async () => {
+        if (!await confirmAction(`Delete ${b.dataset.del}?`, "Delete clip")) return;
+        await apiFetch(`/api/output/${encodeURIComponent(b.dataset.del)}`, { method: "DELETE" });
+        refreshOutputs(true);
+      };
+    });
+  }
+
+  function lookupCaption(filename) {
+    for (const j of state.jobs) {
+      if (j.captions && j.captions[filename]) return j.captions[filename];
+    }
+    const it = state.outputs.items.find((x) => x.filename === filename);
+    return it?.caption || "";
+  }
+
+  $("#btn-outputs").onclick = () => {
+    refreshOutputs(true);
+    $("#output-drawer").classList.toggle("show");
+  };
+  $("#output-sort").value = state.outputSort;
+  $("#output-sort").onchange = () => {
+    state.outputSort = $("#output-sort").value;
+    localStorage.setItem("clipOutputSort", state.outputSort);
+    refreshOutputs(true);
+  };
+  let searchTimer = null;
+  $("#output-search").addEventListener("input", (e) => {
+    clearTimeout(searchTimer);
+    const q = e.target.value.trim();
+    searchTimer = setTimeout(() => {
+      state.outputQuery = q;
+      refreshOutputs(true);
+    }, 200);
+  });
+  $("#btn-output-more").onclick = () => refreshOutputs(false);
+
+  $("#btn-delete-all").onclick = async () => {
+    const total = state.outputs.total || 0;
+    if (!total) { toast("Nothing to delete", "info"); return; }
+    if (!await confirmAction(`Delete all ${total} output clip(s)? This cannot be undone.`, "Delete all")) return;
+    const r = await apiFetch("/api/outputs", { method: "DELETE" }).then((x) => x.json()).catch(() => ({}));
+    if (r.deleted != null) toast(`Deleted ${r.deleted} clip(s)`, "ok");
+    refreshOutputs(true);
+  };
+
+  $("#btn-clear-uploads").onclick = async () => {
+    if (!await confirmAction("Delete all retained source uploads? Queued clips will stop working.", "Clear uploads")) return;
+    try {
+      const r = await apiFetch("/api/uploads", { method: "DELETE" }).then((x) => x.json());
+      toast(`Deleted ${r.deleted || 0} upload(s)`, "ok");
+    } catch { toast("Could not clear uploads", "err"); }
   };
 
   // ---------- docs ----------
@@ -1512,10 +1933,11 @@
       const md = await fetch("/static/docs.md").then((r) => r.text());
       el.innerHTML = renderMarkdown(md);
       docsLoaded = true;
-    } catch (e) {
+    } catch {
       el.innerHTML = `<p class="muted">Could not load documentation.</p>`;
     }
   }
+  $("#btn-docs").onclick = () => openDocs();
 
   // Minimal markdown renderer — headings, bold, inline code, fenced code,
   // unordered lists, horizontal rules. No external library / CDN (offline app).
@@ -1555,7 +1977,6 @@
         buf = { type: "li", text: t.replace(/^-\s+/, "") };
         continue;
       }
-      // indented continuation of the current block, else a paragraph
       if (/^\s/.test(line) && buf) { buf.text += " " + t; continue; }
       if (buf && buf.type === "p") { buf.text += " " + t; continue; }
       flush(); closeList();
@@ -1576,12 +1997,14 @@
     }
     fillSettingsForm(state.config);
     state.editing?._ctl?.refresh();
+    state.editing && queuePrediction(state.editing);
   }
 
   async function loadCapabilities() {
     try {
-      state.caps = await fetch("/api/capabilities").then((r) => r.json());
-      applyCapabilities(state.caps);
+      const caps = await fetch("/api/capabilities").then((r) => r.json());
+      state.caps = caps;
+      applyCapabilities(caps);
     } catch { /* non-fatal */ }
   }
 
@@ -1592,25 +2015,21 @@
   };
   function applyCapabilities(caps) {
     if (!caps) return;
+    const encoders = caps.encoders || caps;
+    // Until the background probe reports, keep every option enabled - the
+    // retry ladder covers a wrong guess, and disabling options would be a lie.
+    if (caps.status && caps.status !== "ready") return;
     const sel = $("#settings-modal [name=hardware]");
     for (const brand of ["amd", "nvidia", "intel"]) {
       const opt = sel.querySelector(`option[value="${brand}"]`);
       if (!opt) continue;
-      const have = HW_ENCODERS[brand].some((e) => caps[e]);
+      const have = HW_ENCODERS[brand].some((e) => encoders[e]);
       opt.disabled = !have;
       const base = opt.textContent.replace(/ \(not detected\)$/, "");
       opt.textContent = have ? base : `${base} (not detected)`;
     }
-    // a selected brand this machine can't use would be saved as-is - switch to auto
     const cur = sel.querySelector(`option[value="${sel.value}"]`);
     if (cur && cur.disabled) sel.value = "auto";
-  }
-
-
-  function effectiveTargetMb(vals) {
-    const tier = vals.discordTier;
-    if (tier && DISCORD_TIERS[tier] != null) return DISCORD_TIERS[tier];
-    return Number(vals.targetSizeMb) || 0;
   }
 
   function validateSettingsVals(vals) {
@@ -1631,6 +2050,7 @@
       targetSizeMb: Number(m.querySelector("[name=targetSizeMb]").value) || 0,
       discordTier: m.querySelector("[name=discordTier]").value,
       encodeSpeed: m.querySelector("[name=encodeSpeed]").value,
+      frameAccurateCutMode: m.querySelector("[name=frameAccurateCutMode]").value,
       twoPass: m.querySelector("[name=twoPass]").checked,
     };
     const eff = effectiveTargetMb(vals);
@@ -1639,10 +2059,12 @@
     const hw = HW_LABELS_UI[vals.hardware] || vals.hardware;
     const tierNote = DISCORD_TIERS[vals.discordTier] ? "Size preset applied" : "";
     m.querySelector("[name=targetSizeMb]").disabled = !!tierNote;
+    const cut = { auto: "exact for short cuts", always: "always exact", never: "always fast" }[vals.frameAccurateCutMode] || "";
     $("#settings-summary").innerHTML =
       `<strong>Effective output:</strong> ${codec} · ${cont} · ${hw} · ` +
       (eff > 0 ? `${eff} MB cap` : "no size cap (CRF)") +
-      (tierNote ? ` <span class="muted small">(${tierNote})</span>` : "");
+      (tierNote ? ` <span class="muted small">(${tierNote})</span>` : "") +
+      (cut ? ` · cuts ${cut}` : "");
     const warns = validateSettingsVals(vals);
     const wEl = $("#settings-warnings");
     if (warns.length) {
@@ -1660,6 +2082,7 @@
     m.querySelector("[name=codec]").value = c.codec || "h264";
     m.querySelector("[name=container]").value = c.container || "mp4";
     m.querySelector("[name=targetSizeMb]").value = c.targetSizeMb ?? 25;
+    m.querySelector("[name=discordTier]").value = c.discordTier ?? "free";
     m.querySelector("[name=hwaccelDecode]").checked = c.hwaccelDecode !== false;
     m.querySelector("[name=crfMaxrateMultiplier]").value = c.crfMaxrateMultiplier ?? 2.0;
     const vib = m.querySelector("[name=vibrance]");
@@ -1667,7 +2090,6 @@
     $("#vibrance-label").textContent = `${vib.value}%`;
     m.querySelector("[name=stretch]").checked = !!c.stretch;
     m.querySelector("[name=ffmpegPath]").value = c.ffmpegPath || "";
-    // smart pipeline
     m.querySelector("[name=outputHeight]").value = c.outputHeight ?? "auto";
     m.querySelector("[name=encoderQualityMode]").value =
       c.encoderQualityMode === "software_always" ? "software_always" : "auto";
@@ -1680,24 +2102,20 @@
     m.querySelector("[name=fpsCustom]").value = c.fpsCustom ?? 48;
     toggleFpsCustom();
     m.querySelector("[name=hdrToneMap]").checked = c.hdrToneMap !== false;
-    m.querySelector("[name=frameAccurateCut]").checked = !!c.frameAccurateCut;
-    // audio
+    m.querySelector("[name=frameAccurateCutMode]").value = c.frameAccurateCutMode ?? "auto";
     m.querySelector("[name=audioBitrateMode]").value = String(c.audioBitrateMode ?? "auto");
     m.querySelector("[name=audioCodec]").value = c.audioCodec ?? "aac";
     m.querySelector("[name=normalizeAudio]").checked = c.normalizeAudio !== false;
-    // volume boost: a preset name maps to its option; anything else (a numeric
-    // dB value) selects Custom and fills the dB field.
     const vb = c.volumeBoost ?? "none";
     const vbPreset = ["none", "low", "medium", "high"].includes(String(vb));
     m.querySelector("[name=volumeBoost]").value = vbPreset ? String(vb) : "custom";
     m.querySelector("[name=volumeBoostDb]").value = vbPreset ? 6 : Number(vb) || 6;
     toggleVolumeCustom();
-    // jobs
     m.querySelector("[name=maxConcurrentJobs]").value = c.maxConcurrentJobs ?? 2;
     m.querySelector("[name=doneAction]").value = c.doneAction ?? "process";
     m.querySelector("[name=cleanupDays]").value = c.cleanupDays ?? 14;
-    // discord
-    m.querySelector("[name=discordTier]").value = c.discordTier ?? "free";
+    m.querySelector("[name=retainUploadsDays]").value = c.retainUploadsDays ?? 2;
+    m.querySelector("[name=updateCheck]").checked = c.updateCheck !== false;
     m.querySelector("[name=autoRetryOnDiscordReject]").checked = !!c.autoRetryOnDiscordReject;
     m.querySelector("[name=discordMode]").value = c.discordMode || "webhook";
     m.querySelector("[name=discordWebhook]").value = c.discordWebhook || "";
@@ -1706,6 +2124,7 @@
     m.querySelector("[name=discordToken]").value = c.discordToken ? "••••••••" : "";
     toggleDiscordMode();
     if (state.caps) applyCapabilities(state.caps);
+    applySettingsSearch($("#settings-search")?.value || "");
     updateSettingsUI();
   }
 
@@ -1732,7 +2151,7 @@
       fpsMode: m.querySelector("[name=fpsMode]").value,
       fpsCustom: Number(m.querySelector("[name=fpsCustom]").value) || 48,
       hdrToneMap: m.querySelector("[name=hdrToneMap]").checked,
-      frameAccurateCut: m.querySelector("[name=frameAccurateCut]").checked,
+      frameAccurateCutMode: m.querySelector("[name=frameAccurateCutMode]").value,
       audioBitrateMode: abm === "auto" ? "auto" : Number(abm),
       audioCodec: m.querySelector("[name=audioCodec]").value,
       normalizeAudio: m.querySelector("[name=normalizeAudio]").checked,
@@ -1742,6 +2161,8 @@
       maxConcurrentJobs: Number(m.querySelector("[name=maxConcurrentJobs]").value) || 2,
       doneAction: m.querySelector("[name=doneAction]").value,
       cleanupDays: Number(m.querySelector("[name=cleanupDays]").value) || 0,
+      retainUploadsDays: Number(m.querySelector("[name=retainUploadsDays]").value) || 0,
+      updateCheck: m.querySelector("[name=updateCheck]").checked,
       discordTier: m.querySelector("[name=discordTier]").value,
       autoRetryOnDiscordReject: m.querySelector("[name=autoRetryOnDiscordReject]").checked,
       discordMode: m.querySelector("[name=discordMode]").value,
@@ -1757,33 +2178,61 @@
     $$(".webhook-only").forEach((el) => (el.style.display = mode === "webhook" ? "" : "none"));
     $$(".token-only").forEach((el) => (el.style.display = mode === "token" ? "" : "none"));
   }
-
-  // the custom-fps field is only relevant when Frame rate is set to Custom
   function toggleFpsCustom() {
     const custom = $("#settings-modal [name=fpsMode]").value === "custom";
     $("#fps-custom-wrap").style.display = custom ? "" : "none";
   }
-
-  // the custom-dB field is only relevant when Volume boost is set to Custom
   function toggleVolumeCustom() {
     const custom = $("#settings-modal [name=volumeBoost]").value === "custom";
     $("#volume-custom-wrap").style.display = custom ? "" : "none";
   }
 
+  $("#btn-settings").onclick = () => { openModal("settings-modal"); updateSettingsUI(); };
   $("#settings-modal").addEventListener("input", (e) => {
-      if (e.target.matches("select, input")) updateSettingsUI();
-    });
-    $("#settings-modal").addEventListener("change", (e) => {
-      if (e.target.matches("select, input")) updateSettingsUI();
-    });
-    $("#settings-modal [name=discordMode]").addEventListener("change", toggleDiscordMode);
+    if (e.target.matches("select, input")) updateSettingsUI();
+  });
+  $("#settings-modal").addEventListener("change", (e) => {
+    if (e.target.matches("select, input")) updateSettingsUI();
+  });
+  $("#settings-modal [name=discordMode]").addEventListener("change", toggleDiscordMode);
   $("#settings-modal [name=fpsMode]").addEventListener("change", toggleFpsCustom);
   $("#settings-modal [name=volumeBoost]").addEventListener("change", toggleVolumeCustom);
   $("#settings-modal [name=vibrance]").addEventListener("input", (e) => {
     $("#vibrance-label").textContent = `${e.target.value}%`;
   });
 
-  // copy buttons (webhook / token)
+  // S1: search across every control in the advanced section.
+  function applySettingsSearch(q) {
+    const query = (q || "").trim().toLowerCase();
+    const adv = $("#advanced-settings");
+    // Only Advanced is filtered; the essentials always stay visible.
+    for (const label of $$("#advanced-settings .grid-2 > label")) {
+      const name = label.querySelector("[name]")?.getAttribute("name") || "";
+      const text = label.textContent.toLowerCase();
+      const show = !query || text.includes(query) || name.toLowerCase().includes(query);
+      label.classList.toggle("search-hidden", !show);
+    }
+    // group headings follow their labels
+    $$("#advanced-settings .adv-group").forEach((h) => {
+      let n = h.nextElementSibling;
+      let any = false;
+      while (n && !n.classList.contains("adv-group")) {
+        if (n.classList?.contains("grid-2") && n.querySelector("label:not(.search-hidden)")) any = true;
+        n = n.nextElementSibling;
+      }
+      h.classList.toggle("search-hidden", !any);
+    });
+    if (query) adv.open = true;
+  }
+  $("#settings-search").addEventListener("input", (e) => applySettingsSearch(e.target.value));
+
+  // remember whether Advanced was open
+  const advEl = $("#advanced-settings");
+  if (localStorage.getItem("clipAdvancedOpen") === "1") advEl.open = true;
+  advEl.addEventListener("toggle", () => {
+    localStorage.setItem("clipAdvancedOpen", advEl.open ? "1" : "0");
+  });
+
   $$("[data-copy]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const field = $(`#settings-modal [name="${btn.dataset.copy}"]`);
@@ -1797,29 +2246,22 @@
     });
   });
 
-  // Presets fill the settings form only; the user reviews and Saves. The
-  // hardware brand, ffmpeg path and Discord credentials are never touched.
   function applyPreset(name, values) {
     const m = $("#settings-modal");
     for (const [k, v] of Object.entries(values)) {
       const el = m.querySelector(`[name="${k}"]`);
       if (!el) continue;
       if (el.type === "checkbox") el.checked = !!v;
-      // "hardware_always" (older saved presets) is the same thing as "auto"
-      else el.value = v === "hardware_always" ? "auto" : v;
+      else el.value = v;
     }
     toggleDiscordMode();
     toggleFpsCustom();
     toggleVolumeCustom();
-    $("#vibrance-label").textContent =
-      `${m.querySelector("[name=vibrance]").value}%`;
+    $("#vibrance-label").textContent = `${m.querySelector("[name=vibrance]").value}%`;
     updateSettingsUI();
     toast(`${name} preset applied — review and Save`, "ok");
   }
 
-  // Custom presets — user-saved bundles living in custom_presets.json.
-  // Same exclusion rule as the built-ins: hardware, ffmpeg path and Discord
-  // credentials are never saved.
   const PRESET_EXCLUDED = ["hardware", "ffmpegPath", "discordToken", "discordWebhook",
                            "discordTokenPrefix", "discordChannelId"];
 
@@ -1836,7 +2278,7 @@
     const el = $("#custom-presets");
     el.innerHTML = "";
     const names = Object.keys(presets);
-    if (!names.length) { el.innerHTML = ""; return; }
+    if (!names.length) return;
     const label = document.createElement("span");
     label.className = "custom-presets-label";
     label.textContent = "My presets:";
@@ -1859,7 +2301,7 @@
         const ok = await confirmAction(`Delete preset "${name}"?`, "Delete preset");
         if (!ok) return;
         try {
-          const r = await fetch(`/api/custom-presets/${encodeURIComponent(name)}`, { method: "DELETE" });
+          const r = await apiFetch(`/api/custom-presets/${encodeURIComponent(name)}`, { method: "DELETE" });
           if (!r.ok) throw new Error("delete failed");
           toast(`Preset "${name}" deleted`, "ok");
         } catch {
@@ -1890,7 +2332,7 @@
     for (const k of PRESET_EXCLUDED) delete values[k];
     let r;
     try {
-      r = await fetch("/api/custom-presets", {
+      r = await apiFetch("/api/custom-presets", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name, values }),
       }).then((x) => x.json());
@@ -1917,7 +2359,7 @@
     outputHeight: "source", twoPass: true, tenBit: true, lowBitrateDenoise: false,
     denoiseStrength: "light", fpsMode: "auto", fpsCustom: 48,
     hdrToneMap: true, hwaccelDecode: true, normalizeAudio: true,
-    frameAccurateCut: true, stretch: true,
+    frameAccurateCut: false, frameAccurateCutMode: "always", stretch: true,
     audioBitrateMode: "auto", audioCodec: "aac",
   };
   const DISCORD_PRESETS = {
@@ -1930,13 +2372,13 @@
   $("#btn-preset-best").onclick = () => applyPreset("20 MB Best Quality", DISCORD_PRESETS.best);
   $("#btn-preset-speed").onclick = () => applyPreset("20 MB Fast", DISCORD_PRESETS.fast);
 
-  // Max quality - GPU AV1, 10-bit, source resolution & frame rate.
   $("#btn-preset-quality").onclick = () => applyPreset("Max quality", {
     codec: "av1", container: "mp4", outputHeight: "source",
     encoderQualityMode: "auto", encodeSpeed: "quality",
     twoPass: true, tenBit: true, lowBitrateDenoise: false,
     denoiseStrength: "light", fpsMode: "source", hdrToneMap: true,
     hwaccelDecode: true, normalizeAudio: true, frameAccurateCut: false,
+    frameAccurateCutMode: "auto",
     audioBitrateMode: "192", audioCodec: "aac",
   });
 
@@ -1944,11 +2386,11 @@
     const body = readSettingsForm();
     let r;
     try {
-      r = await fetch("/api/config", {
+      r = await apiFetch("/api/config", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       }).then((x) => x.json());
-    } catch (e) {
+    } catch {
       toast("Could not reach the server - settings not saved", "err");
       return;
     }
@@ -1956,14 +2398,18 @@
       toast("Settings saved", "ok");
       closeModal("settings-modal");
       await loadConfig();
+      await loadHealth(true);
     } else {
       toast(`Save failed: ${r.error || "unknown"}`, "err");
     }
   };
 
-  // ---------- keyboard shortcuts ----------
+  // ---------- keyboard ----------
+  function isTyping(e) {
+    const tag = (e.target.tagName || "").toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target.isContentEditable;
+  }
   document.addEventListener("keydown", (e) => {
-    // Escape closes any open modal / the output drawer
     if (e.key === "Escape") {
       if (state.confirmResolve) {
         state.confirmResolve(false);
@@ -1972,12 +2418,22 @@
         return;
       }
       let closed = false;
-      $$(".modal.show").forEach((m) => { m.classList.remove("show"); closed = true; });
+      $$(".modal.show").forEach((m) => { closeModal(m.id); closed = true; });
       const drawer = $("#output-drawer");
       if (!closed && drawer.classList.contains("show")) drawer.classList.remove("show");
       return;
     }
-    // Ctrl/Cmd+Enter = DONE the clip in the editor (blast through a batch)
+    // S3: keep Tab inside the open dialog.
+    if (e.key === "Tab") {
+      const modal = visibleModal();
+      if (!modal) return;
+      const focusable = $$(FOCUSABLE, modal).filter((el) => el.offsetParent !== null);
+      if (!focusable.length) { e.preventDefault(); modal.focus(); return; }
+      const first = focusable[0], last = focusable[focusable.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       if ($("#send-modal").classList.contains("show")) {
         e.preventDefault(); $("#btn-send-confirm").click(); return;
@@ -1989,15 +2445,34 @@
       }
       return;
     }
-
-    // editor shortcuts - act on the clip in the editor. Skipped while typing
-    // in a field or with a modal open.
-    const tag = (e.target.tagName || "").toUpperCase();
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    // E3: undo / redo segment edits
+    if ((e.ctrlKey || e.metaKey) && !$(".modal.show") && !isTyping(e)) {
+      const k = e.key.toLowerCase();
+      if (k === "z") {
+        e.preventDefault();
+        if (e.shiftKey) state.editing?._ctl?.redo(); else state.editing?._ctl?.undo();
+        return;
+      }
+      if (k === "y") {
+        e.preventDefault(); state.editing?._ctl?.redo(); return;
+      }
+    }
+    if (isTyping(e)) return;
     if ($(".modal.show")) return;
     const fc = state.editing;
     if (!fc || !fc._ctl) return;
+    const tag = (e.target.tagName || "").toUpperCase();
     if (e.key === " " && tag !== "BUTTON" && tag !== "VIDEO") { e.preventDefault(); fc._ctl.playPause(); }
+    else if (e.key === "ArrowLeft" && e.altKey) {
+      e.preventDefault();
+      const step = (e.shiftKey ? -10 : -1) * fc._ctl.cutFrame;
+      fc._ctl.moveActive(step, e.shiftKey);
+    }
+    else if (e.key === "ArrowRight" && e.altKey) {
+      e.preventDefault();
+      const step = (e.shiftKey ? 10 : 1) * fc._ctl.cutFrame;
+      fc._ctl.moveActive(step, e.shiftKey);
+    }
     else if (e.key === "ArrowLeft") { e.preventDefault(); e.shiftKey ? fc._ctl.stepSec(-1) : fc._ctl.step(-1); }
     else if (e.key === "ArrowRight") { e.preventDefault(); e.shiftKey ? fc._ctl.stepSec(1) : fc._ctl.step(1); }
     else if (e.key === "i" || e.key === "I") { e.preventDefault(); fc._ctl.setIn(); }
@@ -2006,12 +2481,49 @@
   });
 
   // ---------- init ----------
+  async function loadVersion() {
+    const el = $("#app-version");
+    if (el) el.textContent = APP_VERSION ? `v${APP_VERSION}` : "";
+    try {
+      const v = await fetch("/api/version").then((r) => r.json());
+      if (v.update_available && el) {
+        el.textContent = `v${v.version} → ${v.latest} available`;
+        el.title = "A newer release is available";
+      }
+    } catch { /* offline is fine */ }
+  }
+
+  async function hydrateJobs() {
+    try {
+      const data = await fetch("/api/jobs").then((r) => r.json());
+      const known = new Set(state.jobs.map((j) => j.id));
+      for (const j of (data.jobs || [])) {
+        if (known.has(j.id)) continue;
+        const finished = j.status === "done" || j.status === "cancelled";
+        state.jobs.push({
+          ...j,
+          restored: true,
+          startedAt: j.created ? j.created * 1000 : Date.now(),
+          autoSend: false, sent: true,
+          _hydratedFinished: finished,
+        });
+      }
+      state.jobs.sort((a, b) => (b.created || 0) - (a.created || 0));
+      renderProcessing();
+      if (state.jobs.some((j) => j.status === "running" || j.status === "queued")) {
+        ensureJobPolling();
+      }
+    } catch { /* non-fatal */ }
+  }
+
   loadConfig();
   loadCapabilities();
   loadCustomPresets();
-  refreshOutputs();
+  refreshOutputs(true);
   renderQueue();
   renderEditorSlot();
   loadHealth();
+  hydrateJobs();
+  loadVersion();
   updateChrome();
 })();

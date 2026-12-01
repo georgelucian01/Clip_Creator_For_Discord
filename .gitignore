@@ -3,6 +3,7 @@ config.json
 custom_presets.json
 encoder_cache.json
 jobs_state.json
+output_meta.json
 uploads/
 output/
 # python build artifacts
@@ -11,8 +12,10 @@ __pycache__/
 *.pyc
 # local-only: benchmark harness, results, screenshots
 benchmarks/
-# personal parked notes
-TODO-discord-token-browser-capture.md
+# local scratch (tests, browser automation, generated thumbnails)
+.tmp/
+pytest-of-*/
+clip_creator_thumbs/
 # PyInstaller output (build/dist are regenerated; the exe goes to GitHub Releases)
 build/
 dist/

@@ -12,6 +12,7 @@
   "discordChannelId": "",
   "discordWebhook": "",
   "frameAccurateCut": false,
+  "frameAccurateCutMode": "auto",
   "outputHeight": "source",
   "encoderQualityMode": "auto",
   "encodeSpeed": "quality",
@@ -32,5 +33,7 @@
   "crfMaxrateMultiplier": 2,
   "doneAction": "process_send",
   "volumeBoost": "low",
-  "cleanupDays": 7
+  "cleanupDays": 7,
+  "retainUploadsDays": 2,
+  "updateCheck": true
 }
