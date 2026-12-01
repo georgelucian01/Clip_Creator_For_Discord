@@ -54,13 +54,13 @@ Looser peaks were tested for long clips. They overshoot unpredictably (17% on on
 
 ## 6. Judging by eye
 
-Eight stills from the 90 s clip, shown blind with a hidden copy of the original. Judges: 4 Claude Haiku agents, GPT-6 Luna (Codex), Inkling 2 Mini (local, Basalt). Haiku agent 2 found the hidden copy on 1 of 8 frames, below chance, so it was dropped.
+Eight stills from the 90 s clip, shown blind with a hidden copy of the original. Judges: four vision-model agents, GPT-6 Luna (Codex), Inkling 2 Mini (local, Basalt). Agent 2 found the hidden copy on 1 of 8 frames, below chance, so it was dropped.
 
 | Judge | Hidden copy found | Notes |
 |---|---|---|
-| Haiku 1 | 6/8 | |
-| Haiku 3 | 6/8 | |
-| Haiku 4 | 8/8 | |
+| Agent 1 | 6/8 | |
+| Agent 3 | 6/8 | |
+| Agent 4 | 8/8 | |
 | GPT-6 Luna | 7/8 | |
 | Inkling | 7/8 | |
 

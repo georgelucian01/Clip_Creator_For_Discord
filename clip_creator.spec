@@ -34,7 +34,7 @@ a = Analysis(
         'matplotlib', 'pandas', 'scipy', 'numpy', 'cv2',
         'PIL', 'sklearn', 'IPython', 'jupyter_client', 'notebook',
         'pytest', 'tkinter', 'customtkinter', 'pygame',
-        'openai', 'anthropic', 'langchain', 'langchain_core',
+        'openai', 'langchain', 'langchain_core',
         'discord', 'aiohttp', 'sqlalchemy', 'alembic',
     ],
     noarchive=False,
