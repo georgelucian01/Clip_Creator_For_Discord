@@ -1632,10 +1632,10 @@
         <span class="send-state">${escapeHtml(f.state)}</span>
       </li>`).join("");
   }
-  function setSendState(name, state, error) {
+  function setSendState(name, newState, error) {
     const f = state.sendFiles.find((x) => x.name === name);
     if (!f) return;
-    f.state = state;
+    f.state = newState;
     if (error) f.error = error;
     renderSendList();
   }
