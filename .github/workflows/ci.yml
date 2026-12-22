@@ -51,7 +51,7 @@ jobs:
 
   # Packaging rot should be visible without blocking merges (P0-2).
   build:
-    name: PyInstaller build (allowed to fail)
+    name: App and installer (allowed to fail)
     runs-on: windows-latest
     continue-on-error: true
 
@@ -74,3 +74,35 @@ jobs:
 
       - name: Build ClipCreator.exe
         run: pyinstaller clip_creator.spec --clean --noconfirm
+
+      - name: Build the installer
+        run: |
+          $v = (Select-String -Path app.py -Pattern '^APP_VERSION = "([\d.]+)"').Matches[0].Groups[1].Value
+          "APP_VERSION=$v" >> $env:GITHUB_ENV
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$v" installer\clipcreator.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Install it, start it, and ask for its version
+        run: |
+          $dir = "$env:RUNNER_TEMP\ClipCreator"
+          $setup = Start-Process "dist\installer\ClipCreator-$env:APP_VERSION-setup.exe" -Wait -PassThru `
+            -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/DIR=$dir"
+          if ($setup.ExitCode) { throw "setup failed: $($setup.ExitCode)" }
+          $built = (Get-Item "$dir\ClipCreator.exe").VersionInfo.ProductVersion
+          Start-Process "$dir\ClipCreator.exe"
+          foreach ($i in 1..40) {
+            try { $r = Invoke-RestMethod http://127.0.0.1:5000/api/version; break } catch { Start-Sleep 1 }
+          }
+          $page = (Invoke-WebRequest http://127.0.0.1:5000/ -UseBasicParsing).StatusCode
+          $js = (Invoke-WebRequest http://127.0.0.1:5000/static/app.js -UseBasicParsing).StatusCode
+          "running $($r.version), file version $built, page $page, script $js"
+          if ($r.version -ne $env:APP_VERSION -or $built -ne $env:APP_VERSION) { throw "wrong version" }
+
+      - name: Keep the files for a release
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClipCreator-${{ env.APP_VERSION }}
+          retention-days: 14
+          path: |
+            dist/ClipCreator.exe
+            dist/installer/*.exe

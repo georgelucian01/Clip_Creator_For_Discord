@@ -10,7 +10,32 @@ which the frozen app uses instead of the Werkzeug development server.
 NOT bundled: ffmpeg/, uploads/, output/, config.json live next to the .exe at
 runtime; see README "Bundled FFmpeg".
 """
+import re
+from pathlib import Path
+
 from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.win32.versioninfo import (
+    FixedFileInfo, StringFileInfo, StringStruct, StringTable, VarFileInfo,
+    VarStruct, VSVersionInfo)
+
+# What Windows shows under Properties > Details. One source: APP_VERSION.
+version = re.search(r'^APP_VERSION = "([\d.]+)"',
+                    (Path(SPECPATH) / 'app.py').read_text(encoding='utf-8'), re.M).group(1)
+numbers = tuple(([int(n) for n in version.split('.')] + [0] * 4)[:4])
+version_info = VSVersionInfo(
+    ffi=FixedFileInfo(filevers=numbers, prodvers=numbers),
+    kids=[
+        StringFileInfo([StringTable('040904B0', [
+            StringStruct('FileDescription', 'Clip Creator'),
+            StringStruct('ProductName', 'Clip Creator'),
+            StringStruct('FileVersion', version),
+            StringStruct('ProductVersion', version),
+            StringStruct('OriginalFilename', 'ClipCreator.exe'),
+            StringStruct('LegalCopyright', 'MIT License'),
+        ])]),
+        VarFileInfo([VarStruct('Translation', [0x0409, 1200])]),
+    ],
+)
 
 a = Analysis(
     ['launcher.py'],
@@ -60,4 +85,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    version=version_info,
 )
