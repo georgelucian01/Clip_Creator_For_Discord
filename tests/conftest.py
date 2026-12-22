@@ -5,6 +5,7 @@ and builds a handful of tiny synthetic source clips once per session. All clips
 are 320x240 so encodes finish fast; the suite skips cleanly when ffmpeg is
 absent.
 """
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,10 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+# Keep the suite out of the real uploads, clips and settings. The folder is
+# reused, so the encoder probe runs once rather than on every run.
+os.environ.setdefault("CLIPCREATOR_DATA_DIR", str(ROOT / ".tmp" / "test-data"))
 
 import app as clipapp  # noqa: E402
 

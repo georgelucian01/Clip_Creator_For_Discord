@@ -1,8 +1,10 @@
 """v6: GPU detection and GPU-resident encoding, per-part seeking, multi-track
 audio, waveform, recordings library and the Windows shell actions."""
 import json
+import re
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -340,3 +342,67 @@ def test_copy_and_reveal(client, monkeypatch):
         assert client.post("/api/output/..%2Fconfig.json/reveal").status_code == 404
     finally:
         out.unlink()
+
+
+# ---------- bitrate planning ----------
+def _rate(target="av1", budget=20000.0, kept=10.0, **info):
+    base = {"fps": 60.0, "height": 1080, "duration": 10.0, "codec": "h264", "vbitrate": 50000}
+    return a.plan_video_rate({**base, **info}, {"outputHeight": "source", "fpsMode": "source"},
+                             target, kept, budget)[0]
+
+
+def test_small_sources_are_not_inflated_to_the_cap():
+    assert _rate(vbitrate=4000) == 6000                    # whole file: 1.5x its own rate
+    assert _rate(vbitrate=4000, duration=600.0) == 12000   # a cut may be the busy part
+    assert _rate(vbitrate=200) == 3000                     # never starve the encoder
+
+
+def test_rate_cap_leaves_normal_recordings_alone():
+    assert _rate() == 20000
+    assert _rate(vbitrate=0) == 20000                      # unknown source rate
+
+
+def test_converting_to_an_older_codec_gets_more_bits():
+    assert _rate("h264", vbitrate=4000, budget=99999.0) == 6000
+    assert _rate("h264", vbitrate=4000, budget=99999.0,
+                 codec="av1") == pytest.approx(4000 * 1.8 * 1.5)
+
+
+@needs_ffmpeg
+def test_predicted_size_matches_a_short_encode(client, sample):
+    """A few seconds never fill 20 MB: the editor must not claim they will."""
+    up = upload(client, sample)
+    item = {"filename": up["filename"], "segments": [{"start": 0, "end": 3}],
+            "opts": base_opts(codec="h264", targetSizeMb=20, frameAccurateCut=True)}
+    predicted = client.post("/api/predict", json={"items": [item]}).get_json()["items"][0]
+    assert predicted["mode"] == "FULL_ENCODE" and predicted["fits"]
+    assert predicted["predicted_mb"] < 5
+
+
+# ---------- names people see ----------
+@pytest.mark.parametrize("raw,want", [
+    ("1797946832142_Ace_on_Mirage_c2a745.mp4", "Ace_on_Mirage"),
+    ("1797946832142_clip_1_deface.mkv", "clip_1"),      # our own suffix, even if a word
+    ("Ace_on_Mirage_c2a745.mp4", "Ace_on_Mirage_c2a745"),    # not one of our uploads
+    ("1797946832142_old_style.mp4", "old_style")])
+def test_internal_upload_ids_stay_out_of_clip_names(raw, want):
+    assert a.clean_output_stem(raw) == want
+
+
+def test_jobs_are_named_for_a_reloaded_page():
+    view = a._job_view({"items": [{"filename": "1797946832142_Ace_c2a745.mp4"}], "status": "done"})
+    assert view == {"label": "Ace.mp4", "status": "done"}
+    assert a._job_view({"status": "done"})["label"] == "Clip"
+
+
+# ---------- page and script stay in step ----------
+def test_page_has_every_element_and_setting_the_script_uses(client):
+    """A renamed id or setting breaks the page silently: nothing else checks it."""
+    html = client.get("/").get_data(as_text=True)
+    js = (Path(a.__file__).parent / "static" / "app.js").read_text(encoding="utf-8")
+    ids = set(re.findall(r'\bid="([\w-]+)"', html + js))
+    used = set(re.findall(r'\$\("#([\w-]+)"\)', js))
+    assert len(used) > 50 and used <= ids, sorted(used - ids)
+    names = set(re.findall(r'\bname="(\w+)"', html))
+    per_clip_only = {"frameAccurateCut"}
+    assert set(a.DEFAULT_CONFIG) - per_clip_only <= names

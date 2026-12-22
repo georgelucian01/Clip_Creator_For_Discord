@@ -1174,6 +1174,48 @@ def size_budget(target_mb: float, duration: float, has_audio: bool,
     return total, audio, total - audio if target_mb else None
 
 
+# Rough bits needed for equal quality, relative to H.264.
+_CODEC_EFFICIENCY = {"h264": 1.0, "hevc": 1.5, "av1": 1.8}
+
+
+def plan_video_rate(info: dict, opts: dict, codec: str, kept: float,
+                    video_kbps: float | None
+                    ) -> tuple[float | None, float | None, int, str]:
+    """(video kbps, new fps, output height, reason) for a re-encode.
+
+    The size budget is an upper limit, not a goal: past a point more bits only
+    make the file bigger. Used by both the encoder and /api/predict, so the size
+    shown in the editor is the size the encoder aims for."""
+    fps = float(info.get("fps") or 30.0)
+    target_fps, _ = resolve_target_fps(opts, fps, video_kbps)
+    height, reason = pick_resolution(
+        video_kbps, int(info.get("height") or 1080), str(opts.get("outputHeight", "auto")),
+        codec, target_fps or fps)
+    if video_kbps is None:
+        return None, target_fps, height, reason
+    # implausible bitrates on very short clips
+    ceiling = min(50000, max(
+        3000, round(24000 * (height / 1080) ** 2 * max(target_fps or fps, 30) / 60)))
+    # A re-encode cannot add detail the source never had. The headroom is wider
+    # for a cut: a recording's average rate says little about its busiest scene.
+    source_kbps = float(info.get("vbitrate") or 0)
+    if source_kbps > 0:
+        whole = kept >= float(info.get("duration") or 0) * 0.98
+        gain = (_CODEC_EFFICIENCY.get(normalize_codec(info.get("codec", "")), 1.0)
+                / _CODEC_EFFICIENCY.get(codec, 1.0))
+        ceiling = min(ceiling, max(3000, source_kbps * max(1.0, gain) * (1.5 if whole else 3)))
+    return min(video_kbps, ceiling), target_fps, height, reason
+
+
+def predict_encode_mb(info: dict, opts: dict, kept: float) -> float:
+    """The size a size-capped re-encode aims for, in MB."""
+    target_mb = float(opts.get("targetSizeMb", 0) or 0)
+    _, audio, video = size_budget(target_mb, max(0.001, kept), info.get("has_audio"),
+                                  opts.get("audioBitrateMode", "auto"))
+    video = plan_video_rate(info, opts, resolve_codec(opts), kept, video)[0] or 0
+    return min(target_mb, (video + audio) * kept * 1000 / 8 / MB / 0.97)
+
+
 def resolve_audio_codec(cfg_codec: str, container: str,
                         audio_kbps: int) -> tuple[str, str]:
     """Return (ffmpeg_encoder_name, label). Opus beats AAC at low bitrates, so
@@ -1867,15 +1909,9 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
         notes.append(f"budget: total={total_kbps:.0f}kbps "
                      f"video={video_kbps:.0f}kbps audio={audio_kbps}kbps")
 
-    # resolution
-    target_fps, _ = resolve_target_fps(opts, fps, video_kbps)
-    target_height, res_reason = pick_resolution(
-        video_kbps, source_height, str(opts.get("outputHeight", "auto")),
-        codec, target_fps or fps)
-    if video_kbps is not None:
-        # Avoid asking the encoder for implausible bitrates on very short clips.
-        video_kbps = min(video_kbps, min(50000, max(
-            3000, round(24000 * (target_height / 1080) ** 2 * max(target_fps or fps, 30) / 60))))
+    # resolution and final rate
+    video_kbps, target_fps, target_height, res_reason = plan_video_rate(
+        info, opts, codec, duration, video_kbps)
     notes.append(f"resolution {res_reason}")
 
     # encoder
@@ -2177,9 +2213,10 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
 
 
 def clean_output_stem(raw: str) -> str:
-    """A human-readable stem: drop the upload's leading unix-ms timestamp and
-    sanitize to a portable character set."""
+    """A human-readable stem: drop what _upload_filename added (leading unix-ms
+    timestamp, random suffix) and sanitize to a portable character set."""
     stem = Path(str(raw or "clip")).stem
+    stem = re.sub(r"^\d{13}_(.+)_[0-9a-f]{6}$", r"\1", stem)
     stem = re.sub(r"^\d{10,}_", "", stem)
     stem = re.sub(r"[^A-Za-z0-9._ -]+", "_", stem).strip(" ._")
     return stem[:80] or "clip"
@@ -2754,7 +2791,7 @@ def api_predict():
         if mode == "PASSTHROUGH":
             predicted = info["size"] / MB
         elif mode == "FULL_ENCODE" and target_mb > 0:
-            predicted = target_mb          # the encode is aimed at the cap
+            predicted = predict_encode_mb(info, merged, sum(e - s for s, e in segments))
         fits = (predicted <= target_mb) if (predicted is not None and target_mb > 0) else None
         encoder = note = None
         if mode == "FULL_ENCODE":
@@ -3080,8 +3117,12 @@ def api_process():
 
 def _job_view(j: dict) -> dict:
     """JSON-safe copy of a job dict (drop the Popen handle, verbose log and the
-    raw item list - re-editing goes through /api/job/<id>/reopen)."""
-    return {k: v for k, v in j.items() if k not in ("proc", "log", "items")}
+    raw item list - re-editing goes through /api/job/<id>/reopen). `label` names
+    the job after its first source, for a page that did not start it itself."""
+    first = str(next((it.get("filename") for it in j.get("items") or []), "") or "")
+    label = clean_output_stem(first) + Path(first).suffix if first else "Clip"
+    return {"label": label,
+            **{k: v for k, v in j.items() if k not in ("proc", "log", "items")}}
 
 
 @app.get("/api/jobs")
