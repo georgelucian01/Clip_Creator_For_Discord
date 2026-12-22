@@ -11,17 +11,22 @@ It is a Flask app, shipped as a single `ClipCreator.exe` for 64-bit Windows.
 
 ## Features
 
-- **Multi-segment editor** — mark several keep-ranges on a filmstrip timeline;
-  the kept parts are joined and the gaps dropped
-- **Three processing modes, shown honestly** — `Passthrough · no re-encode`,
-  `Fast cut · keyframe-aligned`, `Re-encode · exact cut`. The copy paths apply
+- **Recent recordings** — opens clips straight from your Videos folder, instantly
+  and without uploading or copying them
+- **Timeline with filmstrip, waveform and zoom** — keep several parts of a
+  recording, keep just the last N seconds, or jump between its loudest moments
+- **All audio tracks** — mix game, microphone and chat tracks into the clip, or
+  pick one
+- **Copy file** — paste the finished clip straight into Discord with Ctrl+V
+- **Expected size and encoder shown before you export** — and whether the video is
+  copied, cut losslessly or re-encoded. The copy paths apply
   only when the output codec and container already match your settings, no
   filters are needed, and the predicted result fits the cap. The AV1 presets
   intentionally re-encode.
 - **Cut precision** — `Auto` re-encodes short cuts for an exact in-point when the
   keyframe would start too early; `Always` / `Never` override it globally, and
-  **Make exact** overrides one clip
-- **Work queue** — upload many files, edit one at a time; **DONE** pushes each
+  **Cut exactly here** overrides one clip
+- **Work queue** — upload many files, edit one at a time; **Export clip** pushes each
   clip to background processing and loads the next one
 - **Stretch to 16:9** with black-bar detection for ultrawide and narrower sources
 - **Vibrance** boost and a post-normalization **volume boost**
@@ -29,12 +34,13 @@ It is a Flask app, shipped as a single `ClipCreator.exe` for 64-bit Windows.
   adaptive frame rate and audio bitrate. The app measures the result and retries
   oversized exports from the source.
 - **Codec / container conversion** — H.264 / HEVC / AV1 in MP4 / MKV / WebM
-- **Hardware acceleration** — auto-detect or AMD AMF, NVIDIA NVENC, Intel QSV,
-  or CPU; the startup probe validates the family your machine actually supports
-  and the pipeline falls back to the CPU equivalent for flaky encoders
+- **NVIDIA, AMD and Intel GPUs** — every encoder is tested with a real encode
+  before it is used, and tested again when the card or driver changes. Clips that
+  need no CPU filter are decoded, scaled and encoded entirely on the GPU. Falls
+  back to another GPU, then the CPU.
 - **HDR → SDR tone mapping** and EBU R128 loudness normalization
 - **Discord upload** — webhook (recommended) or a user token / Bot / Bearer token
-- **Output drawer** — search, sort, paging, thumbnails, rename, download, send
+- **Clips drawer** — search, sort, thumbnails, rename, copy, send, show in folder
   and delete; finished jobs keep their sources for **Edit again**
 - **Background jobs** with progress polling, cancellation and restart recovery
 
@@ -113,7 +119,7 @@ iscc installer\clipcreator.iss
 ```
 
 Output: `dist/installer/ClipCreator-<version>-setup.exe`. Pass a version with
-`iscc /DMyAppVersion=5.3.0 installer\clipcreator.iss`; otherwise the version in
+`iscc /DMyAppVersion=6.0.0 installer\clipcreator.iss`; otherwise the version in
 the script is used.
 
 If a repo-level `ffmpeg\` folder exists when the installer is compiled, the
@@ -156,28 +162,21 @@ Clips are edited one at a time on a filmstrip timeline. Each clip keeps one or
 more **segments** — the parts of the recording you want to keep; the gaps between
 them are removed and the kept parts joined into a single output.
 
-- Drag a segment block's edges to set its in/out point; **+ Add / split** (or
-  double-click the timeline) adds another keep-range.
-- **Loop preview** plays only the kept parts so you can check the cut.
-- The **cut badge** tells you how the clip will be processed before you commit:
-  - **Passthrough · no re-encode** — the file is already the right codec,
-    container and size; the video is copied untouched
-  - **Fast cut · keyframe-aligned** — a lossless stream copy that starts on the
-    nearest keyframe, so it can begin up to about one keyframe interval early
-  - **Re-encode · exact cut** — filters, a format change, a size target the copy
-    can't meet, or exact cut precision
-- When a fast cut would start early, the editor shows `starts up to N s early`
-  and a **Make exact** button.
-- **DONE** (`Ctrl+Enter`) sends the clip to background processing and loads the
-  next pending file. Its mode — *Process* or *Process & send* — is set per-clip
-  or via the **DONE button default** setting.
+- Drag a block's edges to set its start and end; **Split / add** (or dragging
+  across a dimmed area) keeps another part. The mouse wheel zooms.
+- **Preview result** plays only the kept parts so you can check the cut.
+- The panel on the right shows the expected size and how the clip will be made:
+  copied as is, a fast lossless cut (which can start up to one keyframe early), or
+  re-encoded with exact cuts. If a fast cut would start early, **Cut exactly
+  here** fixes that clip.
+- **Export clip** (`Ctrl+Enter`) runs in the background and opens the next pending
+  file. *When it's done* decides whether it is also sent to Discord.
 - Keyboard: `Space` play/pause, `←/→` step a frame, `Shift+←/→` step a second,
   `Alt+←/→` nudge the active segment, `Alt+Shift+←/→` resize it, `I` / `O` set its
-  in/out, `+` split or add a segment, `Ctrl+Z` / `Ctrl+Shift+Z` undo/redo.
+  in/out, `+` split or add a segment, `L` next loud moment, `Ctrl+Z` / `Ctrl+Shift+Z` undo/redo.
 
 Finished clips are named `{name}_{seconds}s_{MB}MB_{id}.{ext}`, for example
-`sample_cut_12s_4.2MB_ab12cd34.mp4`. The **Output** drawer has search, sort,
-paging, thumbnails, rename, download, send and delete. Renaming changes the
+`sample_cut_12s_4.2MB_ab12cd34.mp4`. The **Clips** drawer lists them. Renaming changes the
 display name only; the file keeps its name.
 
 Source uploads are kept for **Keep uploads for (days)** (default 2, `0` = until
@@ -224,7 +223,9 @@ also the app's in-app **?** help. A few of the most-used keys:
 | `frameAccurateCutMode` | `auto` | `auto` / `always` / `never` — see Cut precision |
 | `stretch` | `false` | Stretch sources wider or narrower than 16:9. Per-clip overrides exist. |
 | `cleanupDays` | `14` | Delete `output/` files and thumbnails older than N days (`0` = never) |
-| `retainUploadsDays` | `2` | Keep source uploads for re-editing (`0` = until Clear uploads) |
+| `retainUploadsDays` | `2` | Keep source uploads for re-editing (`0` = until Clear source copies) |
+| `recordingsDir` | empty | Folder for Recent recordings. Empty = the Windows Videos folder. |
+| `audioTracks` | `first` | `first` / `all` (mixed) / a track number, for multi-track recordings |
 
 The full list and the exact auto-resolution thresholds live in
 [static/docs.md](static/docs.md).
@@ -249,6 +250,10 @@ To run it by hand:
 .venv\Scripts\python -m pytest -q
 ```
 
+Tests write to `.tmp/test-data`, never to your real `uploads/`, `output/` or
+`config.json`. Set `CLIPCREATOR_DATA_DIR` to use another folder, for example to run
+several test files at the same time.
+
 Tests skip cleanly when FFmpeg is unavailable; hardware-encoder tests run only
 for the encoders the startup probe finds usable on this machine.
 
@@ -264,6 +269,7 @@ merge.
 
 ```
 app.py                        — Flask backend, FFmpeg pipeline, job system, Discord
+gpu.py                        — GPU detection and the NVIDIA / AMD / Intel pipelines
 launcher.py                   — Entry point for the bundled exe (browser + server)
 clip_creator.spec             — PyInstaller spec (bundles static/, templates/, waitress)
 installer/clipcreator.iss     — Inno Setup installer script

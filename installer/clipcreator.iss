@@ -13,7 +13,7 @@
 
 #ifndef MyAppVersion
   ; Keep in sync with APP_VERSION in app.py when not passed on the command line.
-  #define MyAppVersion "5.2.0"
+  #define MyAppVersion "6.0.0"
 #endif
 
 #define MyAppName "Clip Creator"

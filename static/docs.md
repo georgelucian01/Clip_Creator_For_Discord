@@ -8,56 +8,54 @@ deliberately short.
 
 ---
 
+## Opening a recording
+
+- **Recent recordings** on the home screen lists the newest videos in your
+  recordings folder and its subfolders. By default that is your Windows Videos
+  folder, where most recorders save. Click the folder path to choose another one.
+- **Drop a file** anywhere in the window, or use **Choose a video**.
+
+Opening from the list is instant and uses no extra disk space when the recording
+is on the same drive as Clip Creator (it makes a hard link). On another drive the
+file is copied. Your original recording is never changed or deleted.
+
 ## The editor
 
-Clips are edited one at a time in the timeline editor. A clip keeps one or more
-segments — the parts of the recording to *keep* — and the gaps between them are
-dropped. Kept segments are joined, in playback order, into one output clip.
+A clip keeps one or more parts of the recording. The gaps between them are
+dropped and the kept parts are joined, in order, into one clip.
 
-- **Timeline** — a filmstrip of the clip. Each keep-segment is a highlighted
-  block; the dimmed gaps between blocks are footage that will be removed.
-- **Segment edges** — drag the left or right edge of a block to adjust its in/out
-  point. The video scrubs live as you drag.
-- **Add segment** — the "+ Add / split" button, or double-click an empty part of
-  the timeline. Delete a segment with the x on its block.
-- **Segment list** — shows each segment's in/out timecode; the numbers are
-  editable directly and have frame-step buttons.
-- **Loop preview** — plays only the kept segments, back to back, so you can check
-  the cut before processing.
-- **Title / caption** — an optional one-line message stored with the clip and
-  used as the default text when the finished clip is sent to Discord.
-- **Cut badge** — shows how the clip will be processed (see below). It comes from
-  the server's prediction, not from a guess in the page, so it matches the job.
+- **Timeline** — time ruler, filmstrip and sound. Amber blocks are kept, dimmed
+  areas are removed. Drag a block's edge to move its start or end. Drag across a
+  dimmed area to keep it too. Click the ruler to move the playhead only.
+- **Zoom** — turn the mouse wheel over the timeline, or use + and -. Pan with
+  Shift + wheel or the bar underneath. **Fit** shows the whole recording again.
+- **Set start / Set end** — move the active part's edge to the playhead.
+- **Split / add** — splits at the playhead, or adds a part in a dimmed area.
+- **Keep last…** — keeps only the last 10 seconds to 2 minutes, which is where the
+  action usually is in an instant replay.
+- **Loud moment** — jumps to the loudest second of the recording, then the next
+  loudest, and so on. Handy for finding a fight or a shout in a long recording.
+- **Preview result** — plays only the parts you keep, on repeat.
+- **Audio** — appears when the recording has more than one audio track. See
+  *Audio tracks* below.
+- **Message with the clip** — the text posted with the clip when you choose
+  *Send to Discord*.
 
-A single-segment clip that only trims the start/end can use the fast stream-copy
-path. Two or more keep-segments always go through a full re-encode, because the
-trim-and-join needs a real filtergraph.
+The panel on the right shows the expected size next to your limit, what will
+happen to the video, and which encoder does it. This comes from the same code
+that runs the export, so it matches what you get.
 
-### The cut badge
+### What happens to the video
 
-Every clip shows one of three badges before you press DONE.
-
-- **Passthrough · no re-encode** — nothing needs to change: no cut, no filters,
-  the source is already the selected codec and container, and it already fits the
-  size cap. The file is copied byte-for-byte. If loudness normalization or a
-  volume boost is on, the video is still copied untouched and only the audio is
-  re-encoded.
-- **Fast cut · keyframe-aligned** — a trim is needed, but there are no filters, no
-  codec or container change, and the predicted copy fits the cap. The video bits
-  are copied directly with no quality loss. Compressed video can only start
-  decoding at a keyframe, so a fast cut begins at the nearest keyframe at or
-  before your in-point. It can include up to about one keyframe interval of
-  footage before it (roughly 2 s on H.264/HEVC, 5 s on AV1).
-- **Re-encode · exact cut** — anything that touches the picture or cannot be
-  copied: filters (stretch, vibrance), a codec or container change, a frame-rate,
-  resolution or 10-bit change, a size target the copy paths cannot meet, or a
-  cut-precision policy that asks for exact frames.
-
-When a fast cut would start before your in-point, the editor also shows a
-warning chip such as `starts up to 1.20 s early` next to a **Make exact** button.
-Make exact re-encodes that one clip for an exact cut; it does not change your
-global settings. The job summary records how far a fast cut actually started from
-the requested in-point (when the offset is more than 0.05 s).
+- **Copied as is** — nothing needs to change, so the file is copied. If loudness
+  or volume is adjusted, only the audio is re-encoded.
+- **Fast cut** — the video is copied without quality loss. Compressed video can
+  only start at a keyframe, so a fast cut can begin a little before your start
+  point (up to about 2 s on H.264/HEVC, 5 s on AV1). The editor says how much, and
+  **Cut exactly here** re-encodes that one clip for an exact start.
+- **Re-encodes** — needed for more than one part, for filters (stretch,
+  vibrance), for a codec, container, frame-rate, resolution or 10-bit change, or
+  to fit the size limit. The start and end are exact.
 
 ### Cut precision (`frameAccurateCutMode`)
 
@@ -75,7 +73,7 @@ The **Cut precision** setting decides whether a cut may be keyframe-aligned.
 Configs written before Cut precision existed are migrated automatically: the old
 boolean `frameAccurateCut` `true` becomes **Always**, `false` becomes **Never**.
 That boolean is no longer a global checkbox — it survives only as the per-clip
-flag set by **Make exact**, and as a config key kept for compatibility.
+flag set by **Cut exactly here**, and as a config key kept for compatibility.
 
 The job summary records the cut-precision policy that was applied, plus the
 actual keyframe offset when a fast cut started early.
@@ -90,35 +88,33 @@ While the editor is focused:
 - **Alt+Left / Alt+Right** — nudge the active segment one frame.
   **Alt+Shift+Left / Alt+Shift+Right** — resize its out point ten frames.
 - **I / O** — set the in / out point of the active segment to the playhead.
-- **+** — split at the playhead, or add a segment in a gap.
+- **+** — split at the playhead, or add a part in a gap.
+- **L** — jump to the next loud moment.
 - **Ctrl+Z / Ctrl+Shift+Z** (or **Ctrl+Y**) — undo / redo segment edits (50
   steps).
-- **Ctrl+Enter** — DONE (finish the clip).
-- **Esc** — close a modal or the output drawer.
+- **Ctrl+Enter** — export the clip.
+- **Esc** — close a dialog or the clips drawer.
 
-## Work queue
+## Exporting
 
-Upload as many files as you like — they stack up in the **queue** strip. You edit
-one clip at a time; clicking **DONE** sends that clip to background processing
-and immediately loads the next pending file into the editor.
+Open as many files as you like. They wait under **Next up** while you edit one at
+a time. **Export clip** starts the export in the background and opens the next
+file. With *When it's done* set to **Send to Discord**, the finished clip is also
+posted.
 
-The DONE button has two modes:
+You can apply a **20 MB** preset (Smart, Best Quality or Fast) to a single clip
+with *Export with*. Exports show their stage, speed and time left. Several run at
+once, up to **Max concurrent jobs**, and unfinished ones start again if the app
+restarts.
 
-- **Process** — queue the clip for encoding.
-- **Process & send** — queue it, then upload the finished file to Discord.
-
-The default action comes from **DONE button default** in Settings; the toggle next
-to DONE overrides it for one clip. The editor also lets you apply a **20 MB**
-preset (Smart, Best Quality or Fast) to one clip. Background jobs appear in the
-**Processing** panel with a live stage and progress bar. Several jobs encode at
-once, up to the **Max concurrent jobs** cap. Pending jobs are mirrored to disk and
-re-queued automatically if the app restarts.
+When a clip is ready, **Copy file** puts it on the clipboard: press Ctrl+V in
+Discord to attach it, no webhook needed. **Show in folder** opens Explorer.
 
 ---
 
 ## How a clip is processed
 
-Every clip is classified into one of the three badge modes *before* ffmpeg runs.
+Every clip is classified into one of the three modes above *before* ffmpeg runs.
 The pipeline picks the cheapest mode that still satisfies your settings.
 
 ### When the copy paths apply
@@ -151,8 +147,26 @@ touch the CPU; software encoders are slower but produce better quality at the
 same bitrate because they can spend more time searching for efficient
 compression.
 
-If you pick a GPU brand this machine cannot use, the job falls back to the CPU
-equivalent automatically (`hevc_amf` becomes `libx265`, and so on).
+If you pick a GPU brand this PC cannot use, another working GPU is tried first,
+then the CPU (`hevc_amf` becomes `libx265`, and so on).
+
+**GPU & encoders** in Settings lists your graphics cards and what each one can
+do. The app does not guess from the card's name: it encodes a short test video
+with every encoder, decodes it, and compares the picture with the original. It
+repeats this when FFmpeg, the card or its driver changes. **Test again** repeats
+it on demand.
+
+What current cards can encode:
+
+- **NVIDIA** — H.264 and HEVC on most GTX and RTX cards, AV1 on RTX
+  40 and newer.
+- **AMD** — H.264 and HEVC on all recent cards, AV1 on RX 7000 and newer. H.264 is
+  8-bit only.
+- **Intel** — H.264 and HEVC on recent integrated graphics, AV1 on Arc and Core
+  Ultra.
+
+If your card has no AV1 encoder, an AV1 export runs on the CPU, and the editor
+says so. Choose HEVC to keep it on the GPU.
 
 ### Codec (`codec`)
 
@@ -183,9 +197,10 @@ Trades encoding time against quality by setting the encoder's internal preset.
 **Fast** is the quickest. It affects encoding time, not the target file size.
 
 The mapping is encoder-specific: x264 slow/medium/veryfast, x265 slow/medium/fast,
-SVT-AV1 preset 4/6/10, NVENC p7/p5/p3, AMF quality/balanced/speed, QSV
+SVT-AV1 preset 4/6/9, NVENC p7/p5/p3, AMF quality/balanced/speed, QSV
 slower/medium/veryfast. At **Quality** on an AV1 NVENC card the app also asks for
-NVENC's UHQ tuning.
+NVENC's UHQ tuning, if the card supports it. When SVT-AV1 only stands in for a
+missing GPU encoder it uses presets 7/8/9, which are several times quicker.
 
 ### Output height (`outputHeight`)
 
@@ -222,7 +237,9 @@ fixed targets, it only applies when it is below the source rate.
 
 The size cap in decimal megabytes (20 MB is 20,000,000 bytes). The app computes a
 bitrate, measures the finished file, and re-encodes at a lower bitrate if it is
-over the cap (a small number of retries, always from the source). A target of `0`
+over the cap (a small number of retries, always from the source). The cap is a
+limit, not a goal: a clip that already looks as good as its source stays smaller
+(at most 1.5 times the source's own bitrate, or 3 times for a cut). A target of `0`
 disables the cap and uses constant-quality encoding (CRF/CQP).
 
 The target is only used when **Size cap** (Discord) is set to **Use target size**.
@@ -241,8 +258,10 @@ multiplier to 1.0-5.0.
 
 ### Hardware-accelerated decoding (`hwaccelDecode`)
 
-Uses the GPU to decode the source before re-encoding (`-hwaccel auto`), which
-speeds up full encodes. If the platform cannot hardware-decode a file, it falls
+Uses the GPU to decode the source before re-encoding, which speeds up full
+encodes. When a clip needs no CPU filter, the video stays on the graphics card for
+decoding, scaling and encoding. Joins, stretch, vibrance, denoise and HDR tone
+mapping run on the CPU, as do rotated and unusual sources. If the platform cannot hardware-decode a file, it falls
 back to software automatically. It is skipped on purpose for the AMF AV1 encoder
 (a known ffmpeg/AMF corruption bug) and while tone-mapping HDR to SDR. Leave it
 on.
@@ -267,8 +286,8 @@ encoding time. It does not apply in constant-quality mode (no size target).
 Stores 10 bits per color channel instead of 8, which removes banding in skies,
 smoke and dark scenes and often produces slightly smaller files at the same
 quality. It only takes effect for HEVC or AV1 and only on encoders that support
-10-bit. AMD AMF encoders are excluded; if one is selected, the job uses 8-bit and
-the job summary says so.
+10-bit, which the app tests at startup. If the encoder cannot, the job uses 8-bit
+and the job summary says so.
 
 ### Low-bitrate denoise (`lowBitrateDenoise`)
 
@@ -293,6 +312,14 @@ Hardware decoding is skipped while tone-mapping. Turning this off leaves HDR
 untouched, which may look wrong outside an HDR player.
 
 ## Audio settings
+
+### Audio tracks (`audioTracks`)
+
+OBS, ShadowPlay and others can record the game, your microphone and voice chat as
+separate tracks. Discord and most players only play the first one, so your voice
+goes missing. **Mix all tracks together** puts everything in the clip. You can
+also pick a single track, for example to leave voice chat out. The editor offers
+the same choice per clip. The preview always plays the first track.
 
 ### Audio bitrate (`audioBitrateMode`)
 
@@ -344,6 +371,11 @@ also stretched to 16:9. This can make a narrow source wider (a 4:3 1440x1080
 source can become 1920x1080), but the output height never exceeds the source
 height.
 
+### Recordings folder (`recordingsDir`)
+
+The folder shown under **Recent recordings**, including subfolders up to four
+levels deep. Leave it empty to use your Windows Videos folder.
+
 ### FFmpeg path (`ffmpegPath`)
 
 The folder containing `ffmpeg.exe` and `ffprobe.exe`. Relative paths resolve from
@@ -362,11 +394,10 @@ Hardware encoders handle 2-3 concurrent jobs comfortably; CPU encoding is
 core-hungry and usually performs best at 1-2. Changing this requires an app
 restart.
 
-### DONE button default (`doneAction`)
+### Default export action (`doneAction`)
 
-**Process** queues the encode and loads the next clip. **Process & send** also
-uploads the result to Discord when the job finishes. The toggle next to DONE
-overrides it per clip.
+**Export** encodes the clip and opens the next one. **Export & send to Discord**
+also posts the result when it finishes. You can change it per clip in the editor.
 
 ### Delete outputs after (days) (`cleanupDays`)
 
@@ -377,7 +408,7 @@ folders.
 ### Keep uploads for (days) (`retainUploadsDays`)
 
 How long source uploads stay on disk after a job so a finished clip can be edited
-again. Default 2 days; `0` keeps them until you use **Clear uploads**. Older
+again. Default 2 days; `0` keeps them until you use **Clear source copies**. Older
 uploads are removed at startup only. This is what makes **Edit again** work.
 
 ### Check for updates on startup (`updateCheck`)
@@ -452,8 +483,8 @@ GPU presets fall back to the CPU when the machine has no AV1 encoder. The 20 MB
 presets also appear in the editor for per-clip use. Click Save to apply a preset
 from Settings.
 
-**Save preset…** stores the current form values as a named preset you can apply
-later. Hardware, the FFmpeg path and Discord credentials are never copied into a
+**Save as preset…** stores the current form values as a named preset you can apply
+later. Hardware, the FFmpeg and recordings folders and Discord credentials are never copied into a
 saved preset.
 
 ---
@@ -464,13 +495,13 @@ Finished clips land in `output/` with a readable name:
 
 `{source-name}_{seconds}s_{size}MB_{id}.{ext}`
 
-For example `sample_cut_12s_4.2MB_ab12cd34.mp4`. The source name is the upload's
-filename with the leading timestamp removed and unsafe characters replaced;
+For example `sample_cut_12s_4.2MB_ab12cd34.mp4`. The source name is the
+recording's own name with unsafe characters replaced;
 `seconds` is the total kept footage, `size` is the finished size in decimal MB,
 and `id` is the first 8 characters of the job id. A name collision gets `_2`,
 `_3`, and so on.
 
-The **Output** drawer shows cached thumbnails and:
+The **Clips** drawer shows thumbnails and:
 
 - **Search** — matches the filename, the display name and the caption.
 - **Sort** — Newest, Oldest, Name or Size.
@@ -479,20 +510,20 @@ The **Output** drawer shows cached thumbnails and:
 - **Rename** — sets a display name used in the drawer. The on-disk filename — the
   name Discord receives — is not changed, so existing links keep working. Max
   120 characters.
-- **Download / Send / Delete** per clip, plus **Send selected** and **Delete all**.
-- **Clear uploads** — deletes the retained source uploads (queued clips stop
+- **Copy file / Send / Show in folder / Download / Delete** per clip, plus **Send selected** and **Delete all**.
+- **Clear source copies** — deletes the retained source uploads (queued clips stop
   working).
 
-Sending opens a dialog with an optional message, prefilled from the clip's Title /
-caption when it has one.
+Sending opens a dialog with an optional message, prefilled from the clip's
+message when it has one.
 
 ## Retained uploads and Edit again
 
 A source upload is not deleted when its job succeeds; it stays until
-**Keep uploads for (days)** expires (default 2 days, `0` = until Clear uploads).
-In the **Processing** panel, a finished job offers **Edit again**: it loads the
-original file and its keep-segments back into the editor, so you can export a
-second version without re-uploading the recording. If the upload has already been
+**Keep uploads for (days)** expires (default 2 days, `0` = until Clear source copies).
+Under **Exports**, a finished job offers **Edit again**: it loads the
+original recording, its kept parts and its settings back into the editor, so you can
+export a second version. If the source copy has already been
 cleaned up, Edit again explains that the source is gone.
 
 ## Troubleshooting
@@ -503,7 +534,7 @@ cleaned up, Edit again explains that the source is gone.
 - **"cannot fit Ns into N MB at acceptable quality"** — the duration is too long
   for the size target. Shorten the clip or raise the cap.
 - **The cut starts earlier than I asked** — that is a fast, keyframe-aligned cut.
-  Click **Make exact**, or set Cut precision to **Always**. The job summary records
+  Click **Cut exactly here**, or set Cut precision to **Always**. The job summary records
   the actual offset.
 - **The file is still over the cap** — the app measures the finished file and
   retries from the source a few times; if it still cannot fit, raise the cap or

@@ -35,5 +35,7 @@
   "volumeBoost": "low",
   "cleanupDays": 7,
   "retainUploadsDays": 2,
-  "updateCheck": true
+  "updateCheck": true,
+  "recordingsDir": "",
+  "audioTracks": "first"
 }
