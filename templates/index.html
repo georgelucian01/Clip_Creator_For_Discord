@@ -7,42 +7,75 @@
   <meta name="app-version" content="{{ app_version }}">
   <title>Clip Creator</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
-  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/styles.css?v={{ app_version }}">
 </head>
 <body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l5 5L20 6.5"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></symbol>
+    <symbol id="i-keys" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.5a2.4 2.4 0 1 1 3.3 2.2c-.9.3-1.2.8-1.2 1.9M12 16.6h.01"/></symbol>
+    <symbol id="i-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></symbol>
+    <symbol id="i-split" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M8 8l-4 4 4 4M16 8l4 4-4 4"/></symbol>
+    <symbol id="i-loop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/></symbol>
+    <symbol id="i-vol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H3v6h3l5 4zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></symbol>
+    <symbol id="i-mute" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H3v6h3l5 4zM22 9l-6 6M16 9l6 6"/></symbol>
+    <symbol id="i-full" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5"/></symbol>
+    <symbol id="i-peak" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h3l3-8 5 16 3-8h4"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 3L10 14M21 3l-7 18-4-7-7-4z"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L20 8l-4-4L4 16z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></symbol>
+    <symbol id="i-save" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10l5 5 5-5M4 20h16"/></symbol>
+    <symbol id="i-film" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 4v16M16 4v16M3 9h5M3 15h5M16 9h5M16 15h5"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M17 6h3M4 12h2M10 12h10M4 18h9M17 18h3"/><circle cx="15" cy="6" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="15" cy="18" r="2"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24" fill="currentColor"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></symbol>
+  </svg>
+
   <header class="topbar">
     <div class="brand">
-      <span class="logo"><svg class="ic" viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg></span>
+      <img src="/static/favicon.svg" width="24" height="24" alt="">
       <span>Clip Creator</span>
-      <span id="app-version" class="version muted"></span>
+      <span id="app-version" class="version"></span>
     </div>
     <div class="topbar-actions">
       <button type="button" id="health-chip" class="health-chip" title="Checking FFmpeg…">
         <span class="health-dot" aria-hidden="true"></span><span id="health-label">Checking…</span>
       </button>
-      <button class="btn ghost icon" id="btn-theme" title="Toggle light / dark mode" aria-label="Toggle theme"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></button>
-      <button class="btn ghost icon" id="btn-shortcuts" title="Keyboard shortcuts" aria-label="Keyboard shortcuts"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6"/></svg></button>
-      <button class="btn ghost icon" id="btn-docs" title="Help & documentation" aria-label="Help"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.5a2.4 2.4 0 1 1 3.3 2.2c-.9.3-1.2.8-1.2 1.9"/><path d="M12 16.6h.01"/></svg></button>
-      <button class="btn ghost" id="btn-outputs">Output</button>
-      <button class="btn ghost" id="btn-settings">Settings</button>
+      <button class="btn ghost icon" id="btn-theme" title="Toggle light / dark mode" aria-label="Toggle theme"><svg class="ic" width="16" height="16" aria-hidden="true"><use href="#i-sun"/></svg></button>
+      <button class="btn ghost icon" id="btn-shortcuts" title="Keyboard shortcuts" aria-label="Keyboard shortcuts"><svg class="ic" width="16" height="16" aria-hidden="true"><use href="#i-keys"/></svg></button>
+      <button class="btn ghost icon" id="btn-docs" title="Help" aria-label="Help"><svg class="ic" width="16" height="16" aria-hidden="true"><use href="#i-help"/></svg></button>
+      <button class="btn ghost" id="btn-settings"><svg class="ic" width="16" height="16" aria-hidden="true"><use href="#i-gear"/></svg><span>Settings</span></button>
+      <button class="btn" id="btn-outputs"><svg class="ic" width="16" height="16" aria-hidden="true"><use href="#i-film"/></svg><span>Clips</span></button>
     </div>
   </header>
 
   <main>
     <div id="upload-compact" class="upload-compact hidden">
-      <button type="button" class="btn ghost small" id="btn-add-more">+ Add videos</button>
+      <button type="button" class="btn small" id="btn-add-more"><svg class="ic" width="14" height="14" aria-hidden="true"><use href="#i-plus"/></svg>Add videos</button>
+      <button type="button" class="btn ghost small" id="btn-show-library" aria-expanded="false" aria-controls="library"><svg class="ic" width="14" height="14" aria-hidden="true"><use href="#i-folder"/></svg>Recordings</button>
+      <section id="queue-bar" class="queue-bar hidden" aria-label="Queued clips">
+        <span class="queue-label">Next up <span id="queue-count" class="queue-count">0</span></span>
+        <div id="queue-strip" class="queue-strip"></div>
+      </section>
       <span id="upload-compact-hint" class="muted small"></span>
     </div>
 
     <section id="dropzone" class="dropzone" role="button" tabindex="0" aria-label="Add videos">
       <div id="dropzone-default" class="dropzone-inner">
-        <h1 class="dropzone-title">Drop a clip to fit Discord</h1>
-        <p class="dropzone-sub">Trim it, compress it, post it. Nothing leaves your PC.</p>
-        <ul class="dropzone-points">
-          <li>Cut anywhere in the clip</li>
-          <li>Always fits your size cap</li>
-          <li>Sends straight to your channel</li>
-        </ul>
+        <div>
+          <h1 class="dropzone-title">Drop a recording to clip it</h1>
+          <p class="dropzone-sub">Cut the good part, fit it under Discord's limit, and post it. Everything stays on this PC.</p>
+        </div>
         <div class="dropzone-actions">
           <button type="button" class="btn primary" id="btn-browse">Choose a video</button>
           <button type="button" class="btn ghost" id="btn-how-it-works">How it works</button>
@@ -51,7 +84,7 @@
 
       <div id="setup-card" class="setup-card hidden">
         <h2>FFmpeg is required</h2>
-        <p>Clip Creator uses FFmpeg to read and encode video. Install it, then let us find it — nothing else is needed.</p>
+        <p>Clip Creator uses FFmpeg to read and encode video. Install it, then let us find it. Nothing else is needed.</p>
         <div class="setup-actions">
           <button type="button" class="btn primary" id="btn-detect-ffmpeg">Detect folder</button>
           <button type="button" class="btn ghost" id="btn-setup-settings">Open Settings</button>
@@ -60,94 +93,93 @@
         <p class="muted small">No FFmpeg yet? Get a build from gyan.dev/ffmpeg/builds and unzip it next to Clip Creator.</p>
       </div>
 
-      <input type="file" id="file-input" accept="video/*" multiple hidden>
-    </section>
-
-    <section id="queue-bar" class="queue-bar hidden">
-      <div class="queue-bar-inner">
-        <span class="queue-label">Queue</span>
-        <span id="queue-count" class="queue-count">0</span>
-        <div id="queue-strip" class="queue-strip"></div>
-        <button type="button" class="btn ghost small queue-expand-btn" id="btn-queue-expand" title="Expand queue names"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
-      </div>
+      <input type="file" id="file-input" accept="video/*,.mkv,.flv,.ts" multiple hidden>
     </section>
 
     <section id="editor-slot" class="editor-slot"></section>
 
     <section id="processing" class="processing hidden">
       <div class="processing-head">
-        <h3>Processing <span id="processing-summary" class="muted small"></span></h3>
-        <button type="button" class="btn ghost small processing-toggle hidden" id="btn-processing-toggle" title="Expand/collapse"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+        <h2>Exports <span id="processing-summary" class="muted small"></span></h2>
+        <div id="processing-compact" class="processing-compact hidden"></div>
+        <button type="button" class="btn ghost icon small processing-toggle hidden" id="btn-processing-toggle" title="Show or hide the list" aria-label="Show or hide the export list"><svg class="ic" width="16" height="16" aria-hidden="true"><use href="#i-down"/></svg></button>
       </div>
-      <div id="processing-compact" class="processing-compact hidden"></div>
       <div id="processing-list" class="processing-list"></div>
+    </section>
+
+    <section id="library" class="library" aria-labelledby="library-title">
+      <div class="library-head">
+        <h2 id="library-title">Recent recordings</h2>
+        <button type="button" class="linkish small" id="library-dir" title="Change the recordings folder"></button>
+        <input type="search" id="library-search" placeholder="Search recordings…" autocomplete="off" aria-label="Search recordings">
+        <button type="button" class="btn ghost small" id="btn-library-refresh">Refresh</button>
+      </div>
+      <div id="library-grid" class="library-grid"></div>
+      <button type="button" class="btn ghost hidden" id="btn-library-more">Show more</button>
     </section>
   </main>
 
-  <!-- Output drawer -->
-  <aside id="output-drawer" class="drawer" aria-label="Output clips">
+  <div id="drop-overlay" class="drop-overlay" aria-hidden="true"><span>Drop to add</span></div>
+
+  <!-- Finished clips drawer -->
+  <aside id="output-drawer" class="drawer" aria-label="Finished clips">
     <div class="drawer-head">
-      <h3>Output <span id="output-count" class="muted small"></span></h3>
+      <h3>Clips <span id="output-count" class="muted small"></span></h3>
       <div class="drawer-head-actions">
         <button class="btn ghost small" id="btn-send-selected" title="Send checked clips to Discord">Send selected</button>
-        <button class="btn ghost small" id="btn-delete-all" title="Delete all output clips">Delete all</button>
-        <button class="btn ghost icon" data-close="output-drawer" aria-label="Close output drawer"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        <button class="btn ghost small" id="btn-delete-all" title="Delete all finished clips">Delete all</button>
+        <button class="btn ghost icon" data-close="output-drawer" aria-label="Close clips drawer"><svg class="ic" width="16" height="16" aria-hidden="true"><use href="#i-x"/></svg></button>
       </div>
     </div>
     <div class="output-toolbar">
-      <input type="search" id="output-search" class="output-search" placeholder="Search clips…" autocomplete="off" aria-label="Search output clips">
-      <label class="output-sort-label muted small">
-        Sort
-        <select id="output-sort" class="output-sort">
-          <option value="newest">Newest</option>
-          <option value="oldest">Oldest</option>
-          <option value="name">Name</option>
-          <option value="size">Size</option>
-        </select>
-      </label>
+      <input type="search" id="output-search" class="output-search" placeholder="Search clips…" autocomplete="off" aria-label="Search finished clips">
+      <select id="output-sort" class="output-sort" aria-label="Sort clips">
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option value="name">Name</option>
+        <option value="size">Size</option>
+      </select>
     </div>
     <div id="output-list" class="output-list"></div>
     <div class="drawer-foot">
+      <button class="btn ghost small" id="btn-clear-uploads" title="Delete the app's copies of your source videos. Your own recordings are not touched.">Clear source copies</button>
       <button class="btn ghost small hidden" id="btn-output-more">Load more</button>
-      <button class="btn ghost small" id="btn-clear-uploads" title="Delete retained source uploads">Clear uploads</button>
     </div>
   </aside>
 
   <!-- Settings modal -->
   <div id="settings-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-    <div class="modal-content">
+    <div class="modal-content settings">
       <div class="modal-head">
         <h3 id="settings-title">Settings</h3>
-        <button class="btn ghost icon" data-close="settings-modal" aria-label="Close settings"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        <input type="search" id="settings-search" placeholder="Search settings…" autocomplete="off" aria-label="Search settings">
+        <button class="btn ghost icon" data-close="settings-modal" aria-label="Close settings"><svg class="ic" width="16" height="16" aria-hidden="true"><use href="#i-x"/></svg></button>
       </div>
+      <nav class="set-nav" aria-label="Settings sections">
+        <button type="button" data-goto="output">Output</button>
+        <button type="button" data-goto="discord">Discord</button>
+        <button type="button" data-goto="gpu">GPU &amp; encoders</button>
+        <button type="button" data-goto="video">Video</button>
+        <button type="button" data-goto="audio">Audio</button>
+        <button type="button" data-goto="files">Files &amp; app</button>
+      </nav>
       <div class="modal-body">
-
-        <div id="settings-summary" class="settings-summary" aria-live="polite"></div>
         <div id="settings-warnings" class="settings-warnings hidden" role="alert"></div>
+        <p id="settings-none" class="muted hidden">No setting matches that search.</p>
 
-        <div class="preset-row">
-          <div>
-            <div class="preset-title">Presets</div>
-            <div class="muted small">One-click setting bundles. Each fills the form below — review, then Save.</div>
+        <section class="set-sec" id="set-output" data-sec="output" aria-labelledby="set-output-t">
+          <h4 id="set-output-t">Output</h4>
+          <p class="muted small">Start from a preset, or set the essentials yourself. Nothing changes until you save.</p>
+          <div class="preset-row">
+            <div class="preset-buttons">
+              <button class="btn" id="btn-preset-smart" title="Recommended. 20 MB AV1 on the GPU at its best quality settings.">20 MB · Smart</button>
+              <button class="btn" id="btn-preset-best" title="20 MB AV1 on the CPU (SVT-AV1 preset 4). Best quality per MB, much slower.">20 MB · Best Quality</button>
+              <button class="btn" id="btn-preset-speed" title="20 MB AV1 on the GPU with faster settings. Quickest.">20 MB · Fast</button>
+              <button class="btn" id="btn-preset-quality" title="GPU AV1, 10-bit, source resolution &amp; fps. Keeps your size target.">Max quality</button>
+              <button class="btn ghost" id="btn-save-preset" title="Save the current form values as a named preset you can apply later. Hardware, folders and Discord credentials are excluded.">Save as preset&hellip;</button>
+            </div>
+            <div id="custom-presets" class="custom-presets"></div>
           </div>
-          <div class="preset-buttons">
-            <button class="btn" id="btn-preset-smart" title="Recommended. 20 MB AV1 on the GPU at its best quality settings.">20 MB · Smart</button>
-            <button class="btn" id="btn-preset-best" title="20 MB AV1 on the CPU (SVT-AV1 preset 4). Best quality per MB, much slower.">20 MB · Best Quality</button>
-            <button class="btn" id="btn-preset-speed" title="20 MB AV1 on the GPU with faster settings. Quickest.">20 MB · Fast</button>
-            <button class="btn" id="btn-preset-quality" title="GPU AV1, 10-bit, source resolution &amp; fps. Keeps your size target.">Max quality</button>
-            <button class="btn ghost" id="btn-save-preset" title="Save the current form values as a named preset you can apply later. Hardware, ffmpeg path and Discord credentials are excluded.">Save preset&hellip;</button>
-          </div>
-        </div>
-        <div id="custom-presets" class="custom-presets"></div>
-
-        <div class="settings-search-row">
-          <input type="search" id="settings-search" placeholder="Search settings…" autocomplete="off" aria-label="Search settings">
-        </div>
-
-        <!-- Simple: the four decisions a first-time user actually makes. The
-             canonical inputs live here; readSettingsForm() reads them by name. -->
-        <section class="section simple-section" aria-labelledby="simple-title">
-          <h4 id="simple-title">The essentials</h4>
           <div class="grid-2">
             <label title="How large the exported clip may be. Discord's free cap is 20 MB.">
               <span>Size cap</span>
@@ -178,6 +210,37 @@
                 <option value="never">Never (always fast)</option>
               </select>
             </label>
+            <label title="Video compression format. AV1 = best quality per MB. HEVC = good balance. H.264 = most compatible. Auto prefers available hardware AV1, then HEVC, then H.264.">
+              <span>Codec</span>
+              <select name="codec">
+                <option value="auto">Auto (AV1 → HEVC → H.264)</option>
+                <option value="h264">H.264</option>
+                <option value="hevc">HEVC / H.265</option>
+                <option value="av1">AV1</option>
+              </select>
+            </label>
+            <label title="Output file format wrapper. MP4 = most compatible, MKV = flexible, WEBM = web-native (AV1 only).">
+              <span>Container</span>
+              <select name="container">
+                <option value="mp4">MP4</option>
+                <option value="mkv">MKV</option>
+                <option value="webm">WebM</option>
+              </select>
+            </label>
+            <label title="What the editor's Export button does by default. Export queues the encode; Export &amp; send also uploads the result to Discord when it finishes.">
+              <span>Default export action</span>
+              <select name="doneAction">
+                <option value="process">Export</option>
+                <option value="process_send">Export &amp; send to Discord</option>
+              </select>
+            </label>
+          </div>
+        </section>
+
+        <section class="set-sec" id="set-discord" data-sec="discord" aria-labelledby="set-discord-t">
+          <h4 id="set-discord-t">Discord</h4>
+          <p class="muted small">A webhook is the safe choice. Using your own user token breaks Discord's terms, even for personal use.</p>
+          <div class="grid-2">
             <label class="full" title="How to send to Discord. Webhook = simple URL. Token = your user/bot account (Discord ToS risk).">
               <span>Send to Discord via</span>
               <select name="discordMode">
@@ -211,48 +274,27 @@
                 <button type="button" class="btn ghost small" data-copy="discordToken" title="Copy to clipboard">Copy</button>
               </span>
             </label>
+            <label class="check" title="If Discord rejects the upload as too large, re-encode at 80% size and try again once.">
+              <input type="checkbox" name="autoRetryOnDiscordReject">
+              <span>Auto-retry on size reject (re-encode at 80%)</span>
+            </label>
           </div>
         </section>
 
-        <details class="section section-searchable" id="advanced-settings">
-          <summary><span class="section-icon"><svg class="ic" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h2M10 12h10M4 18h9M17 18h3"/><circle cx="15" cy="6" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="15" cy="18" r="2"/></svg></span><h4>Advanced</h4></summary>
-
-          <h5 class="adv-group">Encoder</h5>
+        <section class="set-sec" id="set-gpu" data-sec="gpu" aria-labelledby="set-gpu-t">
+          <h4 id="set-gpu-t">GPU &amp; encoders</h4>
+          <p class="muted small">Checked with real test encodes on this PC, not guessed from the card's name.</p>
+          <div id="gpu-panel" class="gpu-panel" aria-live="polite"></div>
           <div class="grid-2">
             <label title="Which encoder family to use. Auto-detect picks NVENC/AMF/QSV based on what this machine validated as usable; CPU works on any machine but is slower.">
               <span>Hardware</span>
               <select name="hardware">
                 <option value="auto">Auto-detect (recommended)</option>
-                <option value="cpu">CPU (libx264/libx265)</option>
+                <option value="cpu">CPU</option>
                 <option value="amd">AMD AMF</option>
                 <option value="nvidia">NVIDIA NVENC</option>
                 <option value="intel">Intel QSV</option>
               </select>
-            </label>
-            <label title="Video compression format. AV1 = best quality per MB. HEVC = good balance. H.264 = most compatible. Auto prefers available hardware AV1, then HEVC, then H.264.">
-              <span>Codec</span>
-              <select name="codec">
-                <option value="auto">Auto (AV1 → HEVC → H.264)</option>
-                <option value="h264">H.264</option>
-                <option value="hevc">HEVC / H.265</option>
-                <option value="av1">AV1</option>
-              </select>
-            </label>
-            <label title="Output file format wrapper. MP4 = most compatible, MKV = flexible, WEBM = web-native (AV1 only).">
-              <span>Container</span>
-              <select name="container">
-                <option value="mp4">MP4</option>
-                <option value="mkv">MKV</option>
-                <option value="webm">WebM</option>
-              </select>
-            </label>
-            <label class="check" title="GPU-decode the input video (-hwaccel auto). Falls back to software silently if unsupported.">
-              <input type="checkbox" name="hwaccelDecode">
-              <span>Hardware-accelerated decoding</span>
-            </label>
-            <label title="CRF mode only: peak-bitrate ceiling multiplier. Stops complex clips ballooning. 1.0-5.0.">
-              <span>CRF maxrate multiplier</span>
-              <input type="number" name="crfMaxrateMultiplier" min="1" max="5" step="0.1">
             </label>
             <label title="GPU encoding (fast) or CPU encoding (slow, best quality per MB).">
               <span>Encoder quality mode</span>
@@ -261,9 +303,19 @@
                 <option value="software_always">CPU (slow, best per MB)</option>
               </select>
             </label>
+            <label class="check" title="GPU-decode the input video (-hwaccel auto). Falls back to software silently if unsupported.">
+              <input type="checkbox" name="hwaccelDecode">
+              <span>Hardware-accelerated decoding</span>
+            </label>
+            <label class="check" title="Enable file-level two-pass on CPU or the available hardware rate-control analysis.">
+              <input type="checkbox" name="twoPass">
+              <span>Two-pass / hardware analysis</span>
+            </label>
           </div>
+        </section>
 
-          <h5 class="adv-group">Video</h5>
+        <section class="set-sec" id="set-video" data-sec="video" aria-labelledby="set-video-t">
+          <h4 id="set-video-t">Video</h4>
           <div class="grid-2">
             <label title="Output resolution. Auto picks the best height for your bitrate budget. 'Source' never downscales; stretching to 16:9 can upscale narrower sources.">
               <span>Output height</span>
@@ -277,26 +329,6 @@
                 <option value="480">480p</option>
                 <option value="360">360p</option>
               </select>
-            </label>
-            <label title="Noise-reduction strength used at low bitrates. Stronger = cleaner but softer.">
-              <span>Denoise strength</span>
-              <select name="denoiseStrength">
-                <option value="light">Light</option>
-                <option value="medium">Medium</option>
-                <option value="strong">Strong</option>
-              </select>
-            </label>
-            <label class="check" title="Enable file-level two-pass on CPU or the available hardware rate-control analysis.">
-              <input type="checkbox" name="twoPass">
-              <span>Two-pass / hardware analysis</span>
-            </label>
-            <label class="check" title="Higher color precision per pixel. Smoother gradients, less banding. HEVC/AV1 only.">
-              <input type="checkbox" name="tenBit">
-              <span>10-bit output (HEVC / AV1 — less banding)</span>
-            </label>
-            <label class="check" title="Cleans up noise before encoding so bits go to real detail. Only active below ~1.5 Mbps.">
-              <input type="checkbox" name="lowBitrateDenoise">
-              <span>Low-bitrate denoise (cleaner tight clips)</span>
             </label>
             <label title="Auto reduces high frame rates when the bitrate is tight. Custom can select any rate from 1 to 240 fps.">
               <span>Frame rate</span>
@@ -313,14 +345,54 @@
               <span>Custom fps target</span>
               <input type="number" name="fpsCustom" min="1" max="240" step="1">
             </label>
+            <label title="Noise-reduction strength used at low bitrates. Stronger = cleaner but softer.">
+              <span>Denoise strength</span>
+              <select name="denoiseStrength">
+                <option value="light">Light</option>
+                <option value="medium">Medium</option>
+                <option value="strong">Strong</option>
+              </select>
+            </label>
+            <label title="CRF mode only: peak-bitrate ceiling multiplier. Stops complex clips ballooning. 1.0-5.0.">
+              <span>CRF maxrate multiplier</span>
+              <input type="number" name="crfMaxrateMultiplier" min="1" max="5" step="0.1">
+            </label>
+            <label title="Color saturation boost (100% = no change). Any value other than 100% forces re-encoding.">
+              <span>Vibrance <small id="vibrance-label">100%</small></span>
+              <input type="range" name="vibrance" min="50" max="200" step="5">
+            </label>
+            <label class="check" title="Higher color precision per pixel. Smoother gradients, less banding. HEVC/AV1 only.">
+              <input type="checkbox" name="tenBit">
+              <span>10-bit output (HEVC / AV1 — less banding)</span>
+            </label>
+            <label class="check" title="Cleans up noise before encoding so bits go to real detail. Only active below ~1.5 Mbps.">
+              <input type="checkbox" name="lowBitrateDenoise">
+              <span>Low-bitrate denoise (cleaner tight clips)</span>
+            </label>
             <label class="check" title="Tone-map HDR sources to SDR (BT.709) so colors look right on normal displays.">
               <input type="checkbox" name="hdrToneMap">
               <span>HDR → SDR tone mapping</span>
             </label>
+            <label class="check" title="For sources wider or narrower than 16:9, detect black bars and stretch the picture to 16:9.">
+              <input type="checkbox" name="stretch">
+              <span>Stretch to 16:9 (auto-crop borders)</span>
+            </label>
           </div>
+        </section>
 
-          <h5 class="adv-group">Audio</h5>
+        <section class="set-sec" id="set-audio" data-sec="audio" aria-labelledby="set-audio-t">
+          <h4 id="set-audio-t">Audio</h4>
           <div class="grid-2">
+            <label title="Some recorders save game, microphone and chat as separate audio tracks. Players and Discord only ever play the first one.">
+              <span>Audio tracks</span>
+              <select name="audioTracks">
+                <option value="first">First track only</option>
+                <option value="all">Mix all tracks together</option>
+                <option value="2">Track 2 only</option>
+                <option value="3">Track 3 only</option>
+                <option value="4">Track 4 only</option>
+              </select>
+            </label>
             <label title="Audio quality. Auto scales with the size budget to free bits for video.">
               <span>Audio bitrate</span>
               <select name="audioBitrateMode">
@@ -339,10 +411,6 @@
                 <option value="opus">Opus (better at low bitrates)</option>
               </select>
             </label>
-            <label class="check" title="EBU R128 loudness normalization (-16 LUFS) for consistent volume across clips.">
-              <input type="checkbox" name="normalizeAudio">
-              <span>Loudness normalization (EBU R128)</span>
-            </label>
             <label title="Boost output loudness on top of normalization. Presets add +3 / +6 / +10 dB; Custom sets an exact dB gain.">
               <span>Volume boost</span>
               <select name="volumeBoost">
@@ -357,17 +425,19 @@
               <span>Custom boost (dB)</span>
               <input type="number" name="volumeBoostDb" min="-20" max="30" step="0.5">
             </label>
-          </div>
-
-          <h5 class="adv-group">Defaults</h5>
-          <div class="grid-2">
-            <label title="Color saturation boost (100% = no change). Any value other than 100% forces re-encoding.">
-              <span>Vibrance <small id="vibrance-label">100%</small></span>
-              <input type="range" name="vibrance" min="50" max="200" step="5">
+            <label class="check" title="EBU R128 loudness normalization (-16 LUFS) for consistent volume across clips.">
+              <input type="checkbox" name="normalizeAudio">
+              <span>Loudness normalization (EBU R128)</span>
             </label>
-            <label class="check" title="For sources wider or narrower than 16:9, detect black bars and stretch the picture to 16:9.">
-              <input type="checkbox" name="stretch">
-              <span>Stretch to 16:9 (auto-crop borders)</span>
+          </div>
+        </section>
+
+        <section class="set-sec" id="set-files" data-sec="files" aria-labelledby="set-files-t">
+          <h4 id="set-files-t">Files &amp; app</h4>
+          <div class="grid-2">
+            <label class="full" title="Folder shown under Recent recordings. Subfolders are included. Empty = your Windows Videos folder.">
+              <span>Recordings folder</span>
+              <input type="text" name="recordingsDir" placeholder="Your Windows Videos folder" spellcheck="false">
             </label>
             <label class="full" title="Folder containing ffmpeg.exe and ffprobe.exe. Relative paths resolve from the program directory. Empty = system PATH.">
               <span>FFmpeg path</span>
@@ -376,20 +446,9 @@
                 <button type="button" class="btn ghost small" id="btn-detect-inline" title="Scan this machine for FFmpeg">Detect</button>
               </span>
             </label>
-          </div>
-
-          <h5 class="adv-group">Jobs &amp; storage</h5>
-          <div class="grid-2">
             <label title="How many clips can encode in parallel. Lower values give each job more resources. Restart to apply.">
               <span>Max concurrent jobs <small>restart to apply</small></span>
               <input type="number" name="maxConcurrentJobs" min="1" max="8" step="1">
-            </label>
-            <label title="Default action for the editor's DONE button. Process queues the encode; Process &amp; send also uploads the result to Discord when it finishes.">
-              <span>DONE button default</span>
-              <select name="doneAction">
-                <option value="process">Process</option>
-                <option value="process_send">Process &amp; send to Discord</option>
-              </select>
             </label>
             <label title="On startup, delete output files and thumbnails older than this many days. Set 0 to never auto-delete.">
               <span>Delete outputs after (days) <small>0 = never</small></span>
@@ -403,21 +462,14 @@
               <input type="checkbox" name="updateCheck">
               <span>Check for updates on startup</span>
             </label>
-            <label class="check" title="If Discord rejects the upload as too large, re-encode at 80% size and try again once.">
-              <input type="checkbox" name="autoRetryOnDiscordReject">
-              <span>Auto-retry on size reject (re-encode at 80%)</span>
-            </label>
           </div>
+        </section>
 
-          <p class="muted small">
-            User tokens technically violate Discord's ToS, even for personal use. Webhooks carry no such risk.
-          </p>
-        </details>
-
-        <div class="modal-actions">
-          <button class="btn ghost" data-close="settings-modal">Cancel</button>
-          <button class="btn primary" id="btn-save-settings">Save</button>
-        </div>
+      </div>
+      <div class="modal-actions">
+        <div id="settings-summary" class="settings-summary" aria-live="polite"></div>
+        <button class="btn ghost" data-close="settings-modal">Cancel</button>
+        <button class="btn primary" id="btn-save-settings">Save</button>
       </div>
     </div>
   </div>
@@ -427,7 +479,7 @@
     <div class="modal-content small">
       <div class="modal-head">
         <h3 id="send-title">Send to Discord</h3>
-        <button class="btn ghost icon" data-close="send-modal" aria-label="Close"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        <button class="btn ghost icon" data-close="send-modal" aria-label="Close"><svg class="ic" width="16" height="16" aria-hidden="true"><use href="#i-x"/></svg></button>
       </div>
       <div class="modal-body">
         <label class="full">
@@ -449,7 +501,7 @@
     <div class="modal-content">
       <div class="modal-head">
         <h3 id="docs-title">Help &amp; Documentation</h3>
-        <button class="btn ghost icon" data-close="docs-modal" aria-label="Close"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        <button class="btn ghost icon" data-close="docs-modal" aria-label="Close"><svg class="ic" width="16" height="16" aria-hidden="true"><use href="#i-x"/></svg></button>
       </div>
       <div class="modal-body">
         <div id="docs-content" class="docs">Loading…</div>
@@ -462,7 +514,7 @@
     <div class="modal-content">
       <div class="modal-head">
         <h3 id="job-title">Job detail</h3>
-        <button class="btn ghost icon" data-close="job-modal" aria-label="Close"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        <button class="btn ghost icon" data-close="job-modal" aria-label="Close"><svg class="ic" width="16" height="16" aria-hidden="true"><use href="#i-x"/></svg></button>
       </div>
       <div class="modal-body">
         <video id="job-preview" class="job-preview hidden" controls preload="metadata"></video>
@@ -482,23 +534,26 @@
     <div class="modal-content small">
       <div class="modal-head">
         <h3 id="shortcuts-title">Keyboard shortcuts</h3>
-        <button class="btn ghost icon" data-close="shortcuts-modal" aria-label="Close"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        <button class="btn ghost icon" data-close="shortcuts-modal" aria-label="Close"><svg class="ic" width="16" height="16" aria-hidden="true"><use href="#i-x"/></svg></button>
       </div>
       <div class="modal-body shortcuts-body">
         <table class="shortcuts-table">
           <tbody>
-            <tr><td><kbd>Ctrl</kbd>+<kbd>Enter</kbd></td><td>Finish clip (DONE)</td></tr>
-            <tr><td><kbd>Esc</kbd></td><td>Close modal / drawer</td></tr>
-            <tr><td><kbd>Space</kbd></td><td>Play / pause (editor)</td></tr>
+            <tr><td><kbd>Ctrl</kbd>+<kbd>Enter</kbd></td><td>Export the clip</td></tr>
+            <tr><td><kbd>Esc</kbd></td><td>Close a dialog or the clips drawer</td></tr>
+            <tr><td><kbd>Space</kbd></td><td>Play / pause</td></tr>
             <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>Step one frame</td></tr>
-            <tr><td><kbd>Shift</kbd>+<kbd>←</kbd> / <kbd>→</kbd></td><td>Step 1 second</td></tr>
-            <tr><td><kbd>I</kbd> / <kbd>O</kbd></td><td>Set in / out on active segment</td></tr>
-            <tr><td><kbd>Alt</kbd>+<kbd>←</kbd> / <kbd>→</kbd></td><td>Move active segment</td></tr>
-            <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>←</kbd> / <kbd>→</kbd></td><td>Resize active segment</td></tr>
-            <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></td><td>Undo / redo segment edits</td></tr>
+            <tr><td><kbd>Shift</kbd>+<kbd>←</kbd> / <kbd>→</kbd></td><td>Step one second</td></tr>
+            <tr><td><kbd>I</kbd> / <kbd>O</kbd></td><td>Set start / end of the active part</td></tr>
+            <tr><td><kbd>Alt</kbd>+<kbd>←</kbd> / <kbd>→</kbd></td><td>Move the active part</td></tr>
+            <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>←</kbd> / <kbd>→</kbd></td><td>Move its end by ten frames</td></tr>
+            <tr><td><kbd>+</kbd></td><td>Split, or add a part in a dimmed area</td></tr>
+            <tr><td><kbd>L</kbd></td><td>Jump to the next loud moment</td></tr>
+            <tr><td><kbd>Wheel</kbd> / <kbd>Shift</kbd>+<kbd>Wheel</kbd></td><td>Zoom / pan the timeline</td></tr>
+            <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></td><td>Undo / redo cuts</td></tr>
           </tbody>
         </table>
-        <p class="muted small">Click a queued clip thumbnail to switch which clip you are editing.</p>
+        <p class="muted small">Click a clip under “Next up” to edit it instead.</p>
       </div>
     </div>
   </div>
@@ -508,7 +563,7 @@
     <div class="modal-content small">
       <div class="modal-head">
         <h3 id="save-preset-title">Save preset</h3>
-        <button class="btn ghost icon" data-close="save-preset-modal" aria-label="Close"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        <button class="btn ghost icon" data-close="save-preset-modal" aria-label="Close"><svg class="ic" width="16" height="16" aria-hidden="true"><use href="#i-x"/></svg></button>
       </div>
       <div class="modal-body">
         <p class="muted small">Saves the current form values as a named preset. Hardware, ffmpeg path and Discord credentials are excluded. Existing presets with the same name are overwritten.</p>
@@ -526,7 +581,7 @@
     <div class="modal-content small">
       <div class="modal-head">
         <h3 id="confirm-title">Confirm</h3>
-        <button class="btn ghost icon" data-close="confirm-modal" aria-label="Cancel"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        <button class="btn ghost icon" data-close="confirm-modal" aria-label="Cancel"><svg class="ic" width="16" height="16" aria-hidden="true"><use href="#i-x"/></svg></button>
       </div>
       <div class="modal-body">
         <p id="confirm-msg"></p>
@@ -540,6 +595,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v={{ app_version }}"></script>
 </body>
 </html>

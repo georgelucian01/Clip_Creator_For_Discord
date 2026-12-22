@@ -1,4 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Clip Creator">
-  <rect width="64" height="64" rx="14" fill="#15171c"/>
-  <path d="M25 19.5 47.5 32 25 44.5Z" fill="#6ea8ff"/>
+  <rect width="64" height="64" rx="14" fill="#f5b83d"/>
+  <path d="M14 16v32M50 16v32" stroke="#16130b" stroke-width="6" stroke-linecap="round"/>
+  <path d="M25 21.5 43 32 25 42.5Z" fill="#16130b"/>
 </svg>
