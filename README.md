@@ -2,17 +2,24 @@
 
 **Make any gameplay clip fit Discord — trim it, compress it, post it. Local, free, no account.**
 
+[**Download for Windows**](https://github.com/georgelucian01/Clip_Creator_For_Discord/releases/latest) · [What's new](https://github.com/georgelucian01/Clip_Creator_For_Discord/releases) · [All settings](static/docs.md)
+
+![The editor: two parts of a recording marked on the timeline, with the expected size next to the export button](docs/editor.jpg)
+
 Clip Creator is a small local video editor that runs in your browser. Mark the
 parts of a recording to keep, join several keep-ranges into one clip, optionally
 stretch and boost it, encode it under a size cap, and send it straight to a
 Discord channel. Nothing leaves your PC unless you send it.
 
-It is a Flask app, shipped as a single `ClipCreator.exe` for 64-bit Windows.
+It is a Flask app for 64-bit Windows, available as an installer or a single
+`ClipCreator.exe`.
+
+![The home screen: finished exports and recent recordings](docs/home.jpg)
 
 ## Features
 
-- **Recent recordings** — opens clips straight from your Videos folder, instantly
-  and without uploading or copying them
+- **Recent recordings** — opens clips straight from your Videos folder, and
+  instantly when they are on the same drive
 - **Timeline with filmstrip, waveform and zoom** — keep several parts of a
   recording, keep just the last N seconds, or jump between its loudest moments
 - **All audio tracks** — mix game, microphone and chat tracks into the clip, or
@@ -44,31 +51,33 @@ It is a Flask app, shipped as a single `ClipCreator.exe` for 64-bit Windows.
   and delete; finished jobs keep their sources for **Edit again**
 - **Background jobs** with progress polling, cancellation and restart recovery
 
-## Install (Windows installer)
+## Install
 
-1. Download the latest `ClipCreator-<version>-setup.exe` from the
-   [Releases](https://github.com/georgelucian01/Clip_Creator_For_Discord/releases)
-   page.
-2. Run it. The install is per-user — no admin prompt — into
-   `%LOCALAPPDATA%\ClipCreator`.
-3. It creates a Start Menu shortcut (and an optional desktop icon), then launches
-   `ClipCreator.exe`.
-4. A console window stays open while the server runs. Your browser opens at
-   `http://127.0.0.1:5000`; close the console window to stop the server.
+**1. Get FFmpeg.** Clip Creator uses it to read and encode video. The quickest way is
+this command in a terminal:
 
-If the release was built with FFmpeg (see [Bundled FFmpeg](#bundled-ffmpeg)), the
-installer offers it as a checked component and places it in
-`ClipCreator\ffmpeg\`. Uncheck it only if you already have FFmpeg.
+```powershell
+winget install --id Gyan.FFmpeg --exact
+```
+
+Already have FFmpeg, or prefer to unzip it yourself? See [FFmpeg](#ffmpeg).
+
+**2. Get Clip Creator** from the [latest release](https://github.com/georgelucian01/Clip_Creator_For_Discord/releases/latest):
+
+- `ClipCreator-<version>-setup.exe` installs it for your user into
+  `%LOCALAPPDATA%\ClipCreator` (no admin prompt), with a Start menu shortcut.
+- `ClipCreator.exe` needs no installation. Put it in a folder of its own: your clips
+  and settings are stored next to it.
+
+**3. Run it.** Your browser opens at `http://127.0.0.1:5000`. A console window stays
+open while the app runs; close it to stop.
+
+The files are not code-signed, so Windows may say "Windows protected your PC". Choose
+**More info**, then **Run anyway**, if you downloaded them from this page.
 
 `uploads/`, `output/`, `config.json`, `output_meta.json`, `jobs_state.json` and
-`encoder_cache.json` are created in that folder on first run. Uninstalling
+`encoder_cache.json` are created in the app's folder on first run. Uninstalling
 removes the program, not your clips or settings.
-
-### Portable .exe
-
-Prefer no installer? Put `ClipCreator.exe` in a folder, put an FFmpeg build in
-`ffmpeg\bin\` next to it, and run it. The data files are created next to the exe
-instead of in `%LOCALAPPDATA%`.
 
 ### Updates
 
@@ -76,9 +85,8 @@ Clip Creator makes one request to the GitHub Releases API at startup and reports
 whether a newer version exists (`GET /api/version`). It uploads nothing about your
 clips, and you can turn it off with **Check for updates on startup** in Settings.
 
-Installing a newer version is a normal installer run: same location, same AppId,
-and your settings, uploads and output stay in place. This version has no
-background self-update.
+To update, run the new installer, or replace `ClipCreator.exe`. Your settings,
+uploads and output stay in place. There is no background self-update.
 
 ## Run from source
 
@@ -127,10 +135,14 @@ installer offers to copy it into the install folder as a checked component. Put
 the licence files that came with that FFmpeg build inside the folder — they are
 copied along with the binaries.
 
-## Bundled FFmpeg
+## FFmpeg
 
-FFmpeg is a separate program, not part of the `.exe`. A release can ship a GPL
-FFmpeg build next to it:
+FFmpeg is a separate program and is not included in the downloads. Clip Creator finds
+it on the system PATH, in an `ffmpeg\bin` folder next to the app, or in the folder set
+in **Settings → FFmpeg path**. Use a "full" build: the smaller "essentials" build has
+no CPU encoder for AV1, so PCs without an AV1 graphics card export HEVC instead.
+
+To keep it next to the app, or to ship it with your own build, use this layout:
 
 ```
 ClipCreator/
@@ -155,6 +167,22 @@ from the upstream project.
 bundled build, point it at another folder, or leave it blank to use the system
 PATH. **Detect** in Settings scans the usual install locations and validates each
 candidate.
+
+## Graphics cards
+
+![The GPU panel in Settings, listing what each encoder can do](docs/gpu.jpg)
+
+| | H.264 | HEVC | AV1 |
+|---|---|---|---|
+| NVIDIA | most GTX and RTX cards | most GTX and RTX cards | RTX 40 and newer |
+| AMD | all recent cards | all recent cards | RX 7000 and newer |
+| Intel | recent integrated graphics | recent integrated graphics | Arc and Core Ultra |
+
+**Settings → GPU & encoders** shows what works on your PC. The app tests this with real
+encodes. NVIDIA is tested on real hardware during development; AMD and Intel follow the
+vendors' published settings, so please
+[open an issue](https://github.com/georgelucian01/Clip_Creator_For_Discord/issues) if
+something is off. Without a supported card, everything runs on the CPU.
 
 ## Using the editor
 
@@ -264,7 +292,9 @@ Python 3.12, `requirements.txt` + `requirements-dev.txt`, FFmpeg via Chocolatey 
 with the full build, once with the essentials build, which has no CPU encoder for AV1),
 then `python -m pytest -q --maxfail=5`. A second job builds the exe with
 PyInstaller; it is allowed to fail so packaging rot is visible without blocking a
-merge.
+merge. That job also builds the installer, installs it, starts the app and checks its
+version. Its files are kept for 14 days as the `ClipCreator-<version>` artifact, which is
+what gets attached to a release.
 
 ## Repository layout
 
@@ -279,6 +309,7 @@ static/app.js                 — front-end logic
 static/styles.css             — dark / light theme
 static/docs.md                — in-app help and the single settings reference
 static/favicon.svg            — app / browser icon
+docs/                         — README screenshots
 start.bat                     — creates .venv, installs requirements, runs launcher.py
 tools/test.ps1                — creates/uses .venv and runs pytest
 .github/workflows/ci.yml      — Windows CI (pytest + allowed-to-fail exe build)

@@ -56,7 +56,7 @@ Source: "..\dist\ClipCreator.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 #if BundleFFmpeg
 ; The bundled GPL FFmpeg build keeps its own LICENSE/COPYING files inside the
-; copied folder; do not strip them - see README "Bundled FFmpeg".
+; copied folder; do not strip them - see README "FFmpeg".
 Source: "..\ffmpeg\*"; DestDir: "{app}\ffmpeg"; Tasks: ffmpeg; Flags: ignoreversion recursesubdirs createallsubdirs
 #endif
 

@@ -8,7 +8,7 @@ Bundled: templates/, static/ (including docs.md and favicon.svg) and waitress,
 which the frozen app uses instead of the Werkzeug development server.
 
 NOT bundled: ffmpeg/, uploads/, output/, config.json live next to the .exe at
-runtime; see README "Bundled FFmpeg".
+runtime; see README "FFmpeg".
 """
 import re
 from pathlib import Path
