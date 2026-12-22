@@ -691,6 +691,7 @@ ENCODER_PROBE_STATE: dict = {"status": "pending", "error": None}
 _ENCODER_PROBE_LOCK = threading.Lock()
 _ENCODER_PROBED = threading.Event()
 CPU_ENCODERS = ["libsvtav1", "libx265", "libx264"]
+_CPU_CODEC = {"libsvtav1": "av1", "libx265": "hevc", "libx264": "h264"}
 HW_ENCODERS = ["hevc_amf", "h264_amf", "av1_amf", "hevc_nvenc", "h264_nvenc",
                "av1_nvenc", "hevc_qsv", "h264_qsv", "av1_qsv"]
 CPU_FALLBACK = {
@@ -720,9 +721,41 @@ def supports_ten_bit(encoder: str) -> bool:
     return HW_FEATURES["ten_bit"].get(encoder, encoder in TEN_BIT_ENCODERS)
 
 
+CODEC_NAMES = {"h264": "H.264", "hevc": "HEVC", "av1": "AV1"}
+
+
+def encoder_listed(encoder: str) -> bool:
+    """False only when the probe found this encoder missing or broken. With no
+    result at all (not probed yet, or the probe failed) nothing is ruled out."""
+    return AVAILABLE_ENCODERS.get(encoder, True) or not any(AVAILABLE_ENCODERS.values())
+
+
+def codec_usable(codec: str) -> bool:
+    """Whether anything here can encode it. Smaller FFmpeg builds ("essentials")
+    leave out SVT-AV1, so without an AV1-capable GPU nothing can."""
+    return (encoder_listed(encoder_for(codec, "cpu"))
+            or any(AVAILABLE_ENCODERS.get(encoder_for(codec, v)) for v in gpu.VENDORS))
+
+
+def missing_codec_note(opts: dict, codec: str) -> str | None:
+    """Why the codec is not the one asked for, or why the encode cannot run."""
+    asked = opts.get("codec", "h264")
+    if not codec_usable(codec):
+        name = CODEC_NAMES[codec]
+        where = (f", and WebM needs {name}. Pick MP4 or MKV, or install"
+                 if opts.get("container") == "webm" else ". Install")
+        return f"This FFmpeg can't encode {name} on this PC{where} the full FFmpeg build."
+    if asked not in ("auto", codec):
+        return (f"This FFmpeg can't encode {CODEC_NAMES[asked]} on this PC, so this clip "
+                f"uses {CODEC_NAMES[codec]}. The full FFmpeg build adds {CODEC_NAMES[asked]}.")
+    return None
+
+
 def resolve_codec(opts: dict) -> str:
+    """The codec a re-encode produces: the one asked for, or the best one this
+    machine can encode when it is "auto" or cannot be encoded here."""
     codec = opts.get("codec", "h264")
-    if codec != "auto":
+    if codec != "auto" and (opts.get("container") == "webm" or codec_usable(codec)):
         return codec
     if opts.get("container") == "webm":
         return "av1"
@@ -951,21 +984,19 @@ def ffmpeg_status(force: bool = False) -> dict:
 
 def verify_encoder(encoder: str) -> tuple[str, str | None]:
     """If the chosen encoder is not usable on this machine (not in this ffmpeg
-    build, or previously found to produce corrupt output), fall back to the CPU
-    equivalent. A CPU encoder is returned as-is - there is no lower tier to
-    fall back to, and a misleading "falling back to the same encoder" note
-    (the previous behaviour) just confused the job log."""
-    if encoder in CPU_ENCODERS:
-        # CPU encoders ship in every build - no probe, no fallback below.
+    build, or previously found to produce corrupt output), use a GPU that does
+    this codec, else the CPU equivalent. A CPU encoder with no GPU to take over
+    is returned as-is: resolve_codec() has already picked a codec that works."""
+    if AVAILABLE_ENCODERS.get(encoder, True):
         return encoder, None
-    if not AVAILABLE_ENCODERS or AVAILABLE_ENCODERS.get(encoder, True):
-        return encoder, None
-    # A swapped card or a second GPU: another vendor may still do this codec.
-    codec = encoder.split("_", 1)[0]
+    # A swapped card, a second GPU, or an FFmpeg without this CPU encoder.
+    codec = _CPU_CODEC.get(encoder) or encoder.split("_", 1)[0]
     for vendor in gpu.VENDORS:
         other = encoder_for(codec, vendor)
         if AVAILABLE_ENCODERS.get(other):
             return other, f"encoder {encoder} unavailable - using {other} instead"
+    if encoder in CPU_ENCODERS:
+        return encoder, None
     fallback = CPU_FALLBACK.get(encoder, "libx264")
     return fallback, f"encoder {encoder} unavailable - falling back to {fallback}"
 
@@ -1028,7 +1059,9 @@ def decide_mode(input_path: Path, info: dict, opts: dict,
     want_codec = resolve_codec(opts)
     src_container = input_path.suffix.lower().lstrip(".")
     want_container = opts.get("container", "mp4")
-    codec_change = src_family != want_codec
+    # A source already in the codec asked for needs no encoder: copy it even
+    # when this FFmpeg could not encode that codec.
+    codec_change = src_family not in (want_codec, opts.get("codec"))
     container_change = src_container != want_container
 
     target_mb = float(opts.get("targetSizeMb", 0) or 0)
@@ -1881,6 +1914,9 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
     # ---- FULL_ENCODE ----
     set_stage(job_id, "probing")
     codec = resolve_codec(opts)
+    codec_note = missing_codec_note(opts, codec)
+    if not codec_usable(codec):
+        raise RuntimeError(codec_note)
     container = opts.get("container", "mp4")
     fps = info.get("fps", 30.0)
     source_height = info.get("height", 0) or 1080
@@ -1889,7 +1925,7 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
     if opts.get("stretch"):
         ensure_crop(input_path, info)
 
-    notes: list[str] = []
+    notes: list[str] = [codec_note] if codec_note else []
     # Auditability: say which cut-precision policy produced this re-encode.
     if bool(opts.get("frameAccurateCut")):
         notes.append("cut precision: exact (per-clip 'Make exact')")
@@ -2156,6 +2192,8 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
                         != bitrate_mode_args(encoder, speed, enhanced=False)):
                     enhanced = False
                     notes.append(f"retry {encoder} with compatible rate-control settings")
+                elif not encoder_listed(CPU_FALLBACK[encoder]):
+                    raise        # the GPU's own error beats "Unknown encoder"
                 else:
                     encoder = CPU_FALLBACK[encoder]
                     rate = video_kbps
@@ -2178,7 +2216,8 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
                          "capping the peak at the target")
             on_progress(0.0)
             continue
-        if (size_retries >= 3 or rate <= 24) and encoder in HW_ENCODERS:
+        if ((size_retries >= 3 or rate <= 24) and encoder in HW_ENCODERS
+                and encoder_listed(CPU_FALLBACK[encoder])):
             encoder = CPU_FALLBACK[encoder]
             rate = video_kbps
             size_retries = 0
@@ -2258,6 +2297,11 @@ def run_job(job_id: str, items: list[dict], opts: dict) -> None:
             update_job(job_id, status="cancelled", stage="cancelled")
             return
         update_job(job_id, status="running", started=time.time())
+        if ENCODER_PROBE_STATE["status"] == "pending":
+            # Right after startup: wait for the encoder tests, or the job would
+            # be planned around encoders this machine may not have.
+            set_stage(job_id, "probing")
+            ensure_encoders_probed()
         temp_dir = Path(tempfile.mkdtemp(prefix=f".clip_{job_id}_", dir=OUTPUT_DIR))
 
         for i, item in enumerate(items):
@@ -2733,11 +2777,17 @@ def planned_encoder(opts: dict) -> tuple[str, str | None]:
     encoder, _, _ = pick_encoder(codec, opts.get("hardware", "auto"),
                                  opts.get("encoderQualityMode", "auto"))
     encoder, _ = verify_encoder(encoder)
+    note = missing_codec_note(opts, codec)
+    if note:
+        return encoder, note
+    if (encoder in HW_ENCODERS and (opts.get("encoderQualityMode") == "software_always"
+                                    or opts.get("hardware") == "cpu")):
+        return encoder, (f"This FFmpeg has no {CODEC_NAMES[codec]} encoder for the CPU, so "
+                         "this clip uses the graphics card.")
     if (encoder in CPU_ENCODERS and _ENCODER_PROBED.is_set()
             and opts.get("encoderQualityMode") != "software_always"
             and opts.get("hardware") != "cpu"):
-        label = {"h264": "H.264", "hevc": "HEVC", "av1": "AV1"}[codec]
-        return encoder, (f"No GPU on this PC encodes {label}, so this clip uses the "
+        return encoder, (f"No GPU on this PC encodes {CODEC_NAMES[codec]}, so this clip uses the "
                          "CPU and takes longer.")
     return encoder, None
 
@@ -3613,7 +3663,8 @@ def _is_size_reject(resp) -> bool:
 
 def _shrink_output(path: Path, target_mb: float) -> Path:
     """Re-encode an existing output file to fit a tighter size budget. Used by
-    the optional Discord auto-retry path. Always AV1; WebM only carries Opus."""
+    the optional Discord auto-retry path. AV1 if this machine can encode it; WebM
+    only carries Opus."""
     ffmpeg, _ = get_bins()
     info = probe_video(path)
     duration = max(0.1, info["duration"])
@@ -3630,10 +3681,16 @@ def _shrink_output(path: Path, target_mb: float) -> Path:
     if container == "mp4":
         aargs += ["-movflags", "+faststart"]
 
-    gpu, _ = verify_encoder(encoder_for(
-        "av1", resolve_hardware(load_config().get("hardware"), "av1")))
+    hardware = load_config().get("hardware")
+    wanted = {"codec": "av1", "container": container, "hardware": hardware}
+    codec = resolve_codec(wanted)
+    if not codec_usable(codec):
+        raise RuntimeError(missing_codec_note(wanted, codec))
+    first, _ = verify_encoder(encoder_for(codec, resolve_hardware(hardware, codec)))
+    cpu = encoder_for(codec, "cpu")
+    encoders = list(dict.fromkeys((first, cpu) if encoder_listed(cpu) else (first,)))
     error = ""
-    for enc in dict.fromkeys((gpu, "libsvtav1")):
+    for enc in encoders:
         if enc == "libsvtav1":
             # SVT-AV1 rejects -maxrate outside CRF mode, so -b:v alone sets the rate.
             vargs = ["-c:v", enc, "-preset", "6", "-pix_fmt", "yuv420p10le",
@@ -3641,7 +3698,8 @@ def _shrink_output(path: Path, target_mb: float) -> Path:
         else:
             # compatible rate control plus a tight peak cap: this retry must fit
             vargs = (["-c:v", enc] + bitrate_mode_args(enc, "balanced", enhanced=False)
-                     + ["-pix_fmt", "p010le" if enc in TEN_BIT_ENCODERS else "yuv420p",
+                     + ["-pix_fmt", ("yuv420p" if enc not in TEN_BIT_ENCODERS
+                                     else "p010le" if enc in HW_ENCODERS else "yuv420p10le"),
                         "-b:v", f"{int(video_kbps * 0.9)}k",
                         "-maxrate", f"{int(video_kbps)}k",
                         "-bufsize", f"{int(video_kbps)}k"])
@@ -3650,7 +3708,7 @@ def _shrink_output(path: Path, target_mb: float) -> Path:
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
             error = r.stderr[-400:]
-        elif enc == "libsvtav1" or out.stat().st_size <= target_mb * MB:
+        elif enc == encoders[-1] or out.stat().st_size <= target_mb * MB:
             return out
         else:
             error = "output exceeded the size limit"

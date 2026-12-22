@@ -37,7 +37,7 @@ It is a Flask app, shipped as a single `ClipCreator.exe` for 64-bit Windows.
 - **NVIDIA, AMD and Intel GPUs** — every encoder is tested with a real encode
   before it is used, and tested again when the card or driver changes. Clips that
   need no CPU filter are decoded, scaled and encoded entirely on the GPU. Falls
-  back to another GPU, then the CPU.
+  back to another GPU, then the CPU, then a codec this PC can encode.
 - **HDR → SDR tone mapping** and EBU R128 loudness normalization
 - **Discord upload** — webhook (recommended) or a user token / Bot / Bearer token
 - **Clips drawer** — search, sort, thumbnails, rename, copy, send, show in folder
@@ -260,7 +260,8 @@ for the encoders the startup probe finds usable on this machine.
 ## Continuous integration
 
 [.github/workflows/ci.yml](.github/workflows/ci.yml) runs on `windows-latest`:
-Python 3.12, `requirements.txt` + `requirements-dev.txt`, FFmpeg via Chocolatey,
+Python 3.12, `requirements.txt` + `requirements-dev.txt`, FFmpeg via Chocolatey (once
+with the full build, once with the essentials build, which has no CPU encoder for AV1),
 then `python -m pytest -q --maxfail=5`. A second job builds the exe with
 PyInstaller; it is allowed to fail so packaging rot is visible without blocking a
 merge.

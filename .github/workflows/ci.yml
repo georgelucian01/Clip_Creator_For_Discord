@@ -9,8 +9,14 @@ permissions:
 
 jobs:
   test:
-    name: Tests (Windows, Python 3.12)
+    name: Tests (Windows, Python 3.12, ${{ matrix.ffmpeg }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # "ffmpeg" is the essentials build, which has no SVT-AV1. People use it
+        # too, so exports must work there without it.
+        ffmpeg: [ffmpeg-full, ffmpeg]
 
     steps:
       - name: Check out
@@ -31,7 +37,14 @@ jobs:
           python -m pip install -r requirements.txt -r requirements-dev.txt
 
       - name: Install FFmpeg
-        run: choco install ffmpeg -y --no-progress
+        run: choco install ${{ matrix.ffmpeg }} -y --no-progress
+
+      - name: Check that the full build has the AV1 encoder
+        if: matrix.ffmpeg == 'ffmpeg-full'
+        run: |
+          if (-not (ffmpeg -hide_banner -encoders | Select-String libsvtav1)) {
+            throw "this FFmpeg has no libsvtav1: the AV1 tests would be skipped"
+          }
 
       - name: Run tests
         run: python -m pytest -q --maxfail=5

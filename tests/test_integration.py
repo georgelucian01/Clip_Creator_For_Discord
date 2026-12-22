@@ -24,6 +24,8 @@ _HW_MAP = {
     "h264_qsv": ("h264", "intel"), "hevc_qsv": ("hevc", "intel"),
     "av1_qsv": ("av1", "intel"),
 }
+# Smaller FFmpeg builds have no SVT-AV1. CI installs the full build and checks for it.
+needs_av1 = pytest.mark.skipif(not a.codec_usable("av1"), reason="no AV1 encoder here")
 USABLE_HW = [enc for enc in _HW_MAP if a.AVAILABLE_ENCODERS.get(enc)]
 
 
@@ -95,7 +97,7 @@ def test_legacy_single_segment_shape(client, sample):
 @pytest.mark.parametrize("codec,container", [
     ("h264", "mp4"), ("h264", "mkv"),
     ("hevc", "mp4"), ("hevc", "mkv"),
-    ("av1", "mp4"), ("av1", "mkv"), ("av1", "webm"),
+    *(pytest.param("av1", c, marks=needs_av1) for c in ("mp4", "mkv", "webm")),
 ])
 def test_codec_container_matrix(client, sample, codec, container):
     up = upload(client, sample)
@@ -108,6 +110,18 @@ def test_codec_container_matrix(client, sample, codec, container):
     assert out.endswith(f".{container}")
     assert decodes_clean(out)
     assert _norm_codec(video_stream(out)["codec_name"]) == codec
+
+
+def test_av1_request_exports_with_any_ffmpeg_build(client, sample):
+    """AV1 is the default, so it must work on builds without SVT-AV1 too."""
+    up = upload(client, sample)
+    code, job = run_job(
+        client, [{"filename": up["filename"], "segments": [{"start": 0, "end": 3}]}],
+        base_opts(codec="av1", vibrance=1.05))
+    assert code == 200 and job["status"] == "done" and job["outputs"], job
+    assert decodes_clean(job["outputs"][0])
+    want = "av1" if a.codec_usable("av1") else "hevc"
+    assert _norm_codec(video_stream(job["outputs"][0])["codec_name"]) == want
 
 
 # ---------- hardware encoders (whatever this machine has) ----------
@@ -176,7 +190,8 @@ def test_crf_quality_mode(client, sample):
 
 
 # ---------- 10-bit ----------
-@pytest.mark.parametrize("codec,container", [("hevc", "mkv"), ("av1", "mkv")])
+@pytest.mark.parametrize("codec,container", [
+    ("hevc", "mkv"), pytest.param("av1", "mkv", marks=needs_av1)])
 def test_ten_bit_output(client, sample, codec, container):
     up = upload(client, sample)
     code, job = run_job(

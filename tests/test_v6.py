@@ -2,7 +2,9 @@
 audio, waveform, recordings library and the Windows shell actions."""
 import json
 import re
+import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -377,6 +379,114 @@ def test_predicted_size_matches_a_short_encode(client, sample):
     predicted = client.post("/api/predict", json={"items": [item]}).get_json()["items"][0]
     assert predicted["mode"] == "FULL_ENCODE" and predicted["fits"]
     assert predicted["predicted_mb"] < 5
+
+
+# ---------- FFmpeg builds without SVT-AV1 ----------
+CPU_NO_AV1 = {"libsvtav1": False, "libx265": True, "libx264": True}
+
+
+@pytest.mark.parametrize("gpus,opts,codec,encoder,note", [
+    ({}, {}, "hevc", "libx265", "uses HEVC"),
+    ({"hevc_amf": True, "av1_amf": False}, {}, "hevc", "hevc_amf", "uses HEVC"),
+    ({"h264_qsv": True}, {}, "h264", "h264_qsv", "uses H.264"),
+    ({"av1_nvenc": True}, {}, "av1", "av1_nvenc", None),
+    # CPU asked for, but only the graphics card can do AV1
+    ({"av1_nvenc": True}, {"encoderQualityMode": "software_always"}, "av1", "av1_nvenc",
+     "graphics card"),
+    ({"av1_nvenc": True}, {"hardware": "cpu"}, "av1", "av1_nvenc", "graphics card"),
+    ({}, {"container": "webm"}, "av1", "libsvtav1", "Pick MP4 or MKV"),
+    ({}, {"codec": "h264"}, "h264", "libx264", None)])
+def test_codec_falls_back_when_av1_cannot_be_encoded(monkeypatch, gpus, opts, codec,
+                                                     encoder, note):
+    monkeypatch.setattr(a, "AVAILABLE_ENCODERS", {**CPU_NO_AV1, **gpus})
+    monkeypatch.setattr(a, "_ENCODER_PROBED", threading.Event())
+    opts = {"codec": "av1", "hardware": "auto", "container": "mp4", **opts}
+    assert a.resolve_codec(opts) == codec
+    got, why = a.planned_encoder(opts)
+    assert got == encoder
+    assert why is None if note is None else note in why
+
+
+@pytest.mark.parametrize("probe", [{}, dict.fromkeys(CPU_NO_AV1, False)])
+def test_no_probe_result_rules_nothing_out(monkeypatch, probe):
+    """Still probing, or the probe failed: keep the codec that was asked for."""
+    monkeypatch.setattr(a, "AVAILABLE_ENCODERS", probe)
+    assert a.resolve_codec({"codec": "av1", "hardware": "auto"}) == "av1"
+
+
+@needs_ffmpeg
+def test_av1_export_still_works_without_an_av1_encoder(client, sample, monkeypatch):
+    monkeypatch.setattr(a, "AVAILABLE_ENCODERS", CPU_NO_AV1)
+    up = upload(client, sample)
+    item = {"filename": up["filename"], "segments": [{"start": 0, "end": 3}]}
+    opts = base_opts(codec="av1", tenBit=True, targetSizeMb=20, vibrance=1.1)
+    shown = client.post("/api/predict", json={"items": [{**item, "opts": opts}]}).get_json()
+    assert shown["items"][0]["encoder"] == "libx265"
+    assert "uses HEVC" in shown["items"][0]["encoder_note"]
+    code, job = run_job(client, [item], opts)
+    assert code == 200 and job["status"] == "done" and job["outputs"], job
+    assert video_stream(job["outputs"][0])["codec_name"] == "hevc"
+    assert decodes_clean(job["outputs"][0])
+    assert "uses HEVC" in job["summaries"][0] and job["details"]["codec"] == "hevc"
+
+
+@needs_ffmpeg
+def test_webm_without_an_av1_encoder_says_what_to_do(client, sample, monkeypatch):
+    monkeypatch.setattr(a, "AVAILABLE_ENCODERS", CPU_NO_AV1)
+    up = upload(client, sample)
+    _, job = run_job(client, [{"filename": up["filename"],
+                               "segments": [{"start": 0, "end": 3}]}],
+                     base_opts(codec="av1", container="webm"))
+    assert not job["outputs"] and "Pick MP4 or MKV" in " ".join(job["errors"])
+
+
+def test_av1_source_is_copied_even_if_av1_cannot_be_encoded(monkeypatch, tmp_path):
+    monkeypatch.setattr(a, "AVAILABLE_ENCODERS", CPU_NO_AV1)
+    info = {"duration": 10.0, "size": 5_000_000, "codec": "av1", "fps": 60.0, "height": 1080,
+            "has_audio": False, "vbitrate": 4000, "abitrate": 0, "ten_bit": True}
+    mode, _, _ = a.decide_mode(tmp_path / "in.mp4", info,
+                               {"codec": "av1", "container": "mp4", "targetSizeMb": 20,
+                                "fpsMode": "source"}, [(0.0, 10.0)])
+    assert mode == "PASSTHROUGH"
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("cpu,codec", [
+    (CPU_NO_AV1, "hevc"), ({**CPU_NO_AV1, "libx265": False}, "h264")])
+def test_discord_retry_works_without_an_av1_encoder(sample, tmp_path, monkeypatch, cpu, codec):
+    monkeypatch.setattr(a, "AVAILABLE_ENCODERS", cpu)
+    src = tmp_path / "clip.mp4"
+    shutil.copy(sample, src)
+    out = a._shrink_output(src, 1.0)
+    assert video_stream(out)["codec_name"] == codec and decodes_clean(out)
+
+
+@needs_ffmpeg
+def test_job_started_during_the_encoder_tests_waits_for_them(client, sample, monkeypatch):
+    monkeypatch.setattr(a, "AVAILABLE_ENCODERS", {})
+    monkeypatch.setattr(a, "ENCODER_PROBE_STATE", {"status": "pending", "error": None})
+
+    def finish_probe(force=False):
+        a.AVAILABLE_ENCODERS.update(CPU_NO_AV1)
+        a.ENCODER_PROBE_STATE["status"] = "ready"
+    monkeypatch.setattr(a, "ensure_encoders_probed", finish_probe)
+    up = upload(client, sample)
+    _, job = run_job(client, [{"filename": up["filename"], "segments": [{"start": 0, "end": 3}]}],
+                     base_opts(codec="av1"))
+    assert video_stream(job["outputs"][0])["codec_name"] == "hevc", job
+
+
+def test_gpu_failure_is_reported_when_no_cpu_encoder_can_take_over(tmp_path, monkeypatch):
+    def broken(_job, cmd, *_):
+        raise RuntimeError("driver crashed in " + cmd[cmd.index("-c:v") + 1])
+    monkeypatch.setattr(a, "run_ffmpeg_with_progress", broken)
+    monkeypatch.setattr(a, "AVAILABLE_ENCODERS", {**CPU_NO_AV1, "av1_nvenc": True})
+    info = {**SRC, "duration": 60.0, "size": 9_000_000, "fps": 60.0, "has_audio": False,
+            "vbitrate": 9000, "abitrate": 0, "hdr": False}
+    with pytest.raises(RuntimeError, match="driver crashed in av1_nvenc"):
+        a.process_clip("t", tmp_path / "in.mp4", tmp_path / "out.mp4", [(0, 10)],
+                       base_opts(codec="av1", hardware="auto", targetSizeMb=20, vibrance=1.2),
+                       info, tmp_path, lambda _: None)
 
 
 # ---------- names people see ----------

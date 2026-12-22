@@ -176,6 +176,12 @@ says so. Choose HEVC to keep it on the GPU.
 - **H.264** — the most compatible but the least efficient. Pick it only when you
   need playback on older devices.
 
+If this PC cannot encode the codec you picked, the clip uses the best one it can
+and the editor says so. This happens with AV1 when the graphics card has no AV1
+encoder and FFmpeg is a smaller build, such as gyan.dev's "essentials", which leaves
+out the CPU encoder for AV1. The "full" build includes it. If only the graphics card
+can encode AV1, it is used even when the CPU is selected.
+
 **Auto** prefers a validated hardware AV1 encoder, then HEVC, then H.264. In CPU
 mode it prefers SVT-AV1, then x265, then x264.
 
@@ -184,7 +190,8 @@ mode it prefers SVT-AV1, then x265, then x264.
 `MP4` is universally supported and the safe default. `MKV` is more flexible (more
 codecs, multiple audio tracks) but not playable everywhere. `WebM` is web-native
 and pairs naturally with Opus audio. WebM supports **AV1 video only**; the app
-rejects a WebM job whose codec resolves to H.264 or HEVC. All three containers
+rejects a WebM job whose codec resolves to H.264 or HEVC, and WebM needs an FFmpeg or
+graphics card that can encode AV1. All three containers
 work for Discord.
 
 A full-encode MP4 output — and a copy path that has to re-encode the audio — is
