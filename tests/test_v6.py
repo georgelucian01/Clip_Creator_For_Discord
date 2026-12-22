@@ -1,0 +1,342 @@
+"""v6: GPU detection and GPU-resident encoding, per-part seeking, multi-track
+audio, waveform, recordings library and the Windows shell actions."""
+import json
+import subprocess
+import time
+
+import pytest
+
+import app as a
+import gpu
+from conftest import FFMPEG, needs_ffmpeg
+from _util import (audio_stream, base_opts, decodes_clean, duration_of, run_job,
+                   upload, video_stream)
+
+SRC = {"width": 2560, "height": 1440, "codec": "h264", "pix_fmt": "yuv420p",
+       "ten_bit": False, "rotation": 0}
+
+
+# ---------- vendors ----------
+@pytest.mark.parametrize("dev,name,want", [
+    (r"PCI\VEN_10DE&DEV_2C05", "", "nvidia"), (r"PCI\VEN_1002&DEV_744C", "", "amd"),
+    (r"PCI\VEN_8086&DEV_56A0", "", "intel"), ("", "AMD Radeon RX 7800 XT", "amd"),
+    ("", "Parsec Virtual Display", "")])
+def test_vendor_of(dev, name, want):
+    assert gpu.vendor_of(dev, name) == want
+
+
+def test_friendly_driver():
+    assert gpu.friendly_driver("nvidia", "32.0.15.7680") == "576.80"
+    assert gpu.friendly_driver("amd", "32.0.21013.9004") == "32.0.21013.9004"
+
+
+def test_fingerprint_changes_with_card_and_driver():
+    one = [{"name": "A", "driver": "1"}]
+    assert gpu.fingerprint(one) != gpu.fingerprint([{"name": "A", "driver": "2"}])
+    assert gpu.fingerprint(one) != gpu.fingerprint([{"name": "B", "driver": "1"}])
+
+
+def test_every_hw_encoder_has_a_vendor():
+    assert {gpu.encoder_vendor(e) for e in a.HW_ENCODERS} == set(gpu.VENDORS)
+    assert gpu.encoder_vendor("libsvtav1") == ""
+
+
+# ---------- filter translation ----------
+@pytest.mark.parametrize("vendor,name", [("nvidia", "scale_cuda"), ("amd", "vpp_amf"),
+                                         ("intel", "vpp_qsv")])
+def test_translate_scale(vendor, name):
+    out = gpu.translate_filters(["fps=30", "scale=-2:1080:flags=lanczos"], vendor, SRC, True)
+    assert out[0] == "fps=30" and out[1].startswith(name + "=")
+    assert "1920" in out[1] and "1080" in out[1] and "p010le" in out[1]
+
+
+@pytest.mark.parametrize("cpu_only", ["crop=100:100:0:0", "hqdn3d=1:1:1:1",
+                                      "eq=saturation=1.2", a.HDR_TONEMAP])
+def test_translate_refuses_cpu_only_filters(cpu_only):
+    assert gpu.translate_filters([cpu_only], "nvidia", SRC, False) is None
+
+
+def test_translate_converts_depth_only_when_needed():
+    assert gpu.translate_filters([], "nvidia", SRC, False) == []
+    assert "p010le" in gpu.translate_filters([], "nvidia", SRC, True)[0]
+
+
+@pytest.mark.parametrize("change", [{"rotation": 90}, {"pix_fmt": "yuv444p"},
+                                    {"codec": "prores"}, {"pix_fmt": "yuv420p10le"}])
+def test_source_supported_refuses(change):
+    assert gpu.source_supported(SRC)
+    assert not gpu.source_supported({**SRC, **change})
+
+
+# ---------- encoder settings ----------
+def test_ten_bit_follows_the_probe(monkeypatch):
+    monkeypatch.setitem(a.HW_FEATURES, "ten_bit", {"hevc_amf": True, "hevc_qsv": False})
+    assert a.supports_ten_bit("hevc_amf")
+    assert not a.supports_ten_bit("hevc_qsv")
+    assert a.supports_ten_bit("libx265")
+
+
+def test_nvenc_without_uhq_keeps_the_other_tuning(monkeypatch):
+    monkeypatch.setitem(a.HW_FEATURES, "uhq", {"av1_nvenc": False})
+    args = a.bitrate_mode_args("av1_nvenc", "quality")
+    assert "uhq" not in args and "-lookahead_level" in args and "-temporal-aq" in args
+
+
+def test_amf_tuning_is_per_codec():
+    assert "-vbaq" in a.bitrate_mode_args("hevc_amf", "quality")
+    av1 = a.bitrate_mode_args("av1_amf", "quality")
+    assert "-aq_mode" in av1 and "-vbaq" not in av1
+    assert "-vbaq" not in a.bitrate_mode_args("hevc_amf", "quality", enhanced=False)
+
+
+def test_cpu_standing_in_for_a_gpu_uses_a_quicker_preset():
+    assert int(a.speed_preset("libsvtav1", "quality", standin=True)) > int(
+        a.speed_preset("libsvtav1", "quality"))
+
+
+def test_planned_encoder_explains_cpu_fallback(monkeypatch):
+    monkeypatch.setattr(a, "AVAILABLE_ENCODERS", {"hevc_amf": True, "libsvtav1": True})
+    a._ENCODER_PROBED.set()
+    enc, note = a.planned_encoder({"codec": "av1", "hardware": "auto"})
+    assert enc == "libsvtav1" and "AV1" in note
+    _, note = a.planned_encoder({"codec": "av1", "hardware": "cpu"})
+    assert note is None
+    assert a.planned_encoder({"codec": "hevc", "hardware": "auto"}) == ("hevc_amf", None)
+
+
+# ---------- windows ----------
+def _absolute(windows, placed):
+    return [(round(windows[i][0] + s, 3), round(windows[i][0] + e, 3)) for i, s, e in placed]
+
+
+@pytest.mark.parametrize("segs", [
+    [(0, 2), (100, 105)], [(5, 6), (7, 9), (300, 310)], [(50, 60), (10, 20)],
+    [(10, 20), (12, 15)], [(float(i * 10), i * 10 + 2.0) for i in range(30)]])
+def test_plan_windows_keeps_every_segment(segs):
+    windows, placed = a.plan_windows(segs)
+    assert _absolute(windows, placed) == [(float(s), float(e)) for s, e in segs]
+    assert len(windows) <= a.MAX_INPUTS
+
+
+def test_plan_windows_skips_long_gaps_and_joins_short_ones():
+    assert len(a.plan_windows([(0, 2), (100, 105)])[0]) == 2
+    assert len(a.plan_windows([(0, 2), (3, 5)])[0]) == 1
+
+
+# ---------- audio tracks ----------
+def test_audio_track_indices():
+    info = {"has_audio": True, "audio_tracks": [{}, {}, {}]}
+    pick = lambda v: a.audio_track_indices({"audioTracks": v}, info)
+    assert (pick("first"), pick("all"), pick("2"), pick("7")) == ([0], [0, 1, 2], [1], [0])
+    assert a.audio_track_indices({"audioTracks": "all"}, {"has_audio": False}) == []
+
+
+def test_audio_tracks_config_validation():
+    assert a.coerce_config_values({"audioTracks": "ALL"}) == ({"audioTracks": "all"}, [])
+    assert a.coerce_config_values({"audioTracks": "9; rm"})[1]
+
+
+@pytest.fixture(scope="module")
+def two_tracks(media_dir):
+    """12 s, 2 s GOP: track 1 is silence, track 2 a tone - so which track ended
+    up in the output is audible."""
+    path = media_dir / "two_tracks.mp4"
+    subprocess.run([FFMPEG, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=12",
+                    "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=12",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+                    "-map", "0:v", "-map", "1:a", "-map", "2:a",
+                    "-c:v", "libx264", "-g", "60", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-shortest", str(path)], check=True)
+    return path
+
+
+def _mean_db(name):
+    r = subprocess.run([FFMPEG, "-hide_banner", "-i", str(a.OUTPUT_DIR / name),
+                        "-map", "0:a:0", "-af", "volumedetect", "-f", "null", "-"],
+                       capture_output=True, text=True)
+    return float(r.stderr.split("mean_volume:")[1].split("dB")[0])
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("choice,loud", [("first", False), ("2", True), ("all", True)])
+@pytest.mark.parametrize("segments", [
+    [{"start": 0, "end": 12}],                            # passthrough
+    [{"start": 2, "end": 5}],                             # stream copy
+    [{"start": 0, "end": 2}, {"start": 9, "end": 11}]])   # join
+def test_audio_track_choice_reaches_the_output(client, two_tracks, segments, choice, loud):
+    up = upload(client, two_tracks)
+    assert len(up["info"]["audio_tracks"]) == 2
+    code, job = run_job(client, [{"filename": up["filename"], "segments": segments}],
+                        base_opts(audioTracks=choice, normalizeAudio=False))
+    assert code == 200 and not job["errors"], job
+    assert (_mean_db(job["outputs"][0]) > -40) is loud
+
+
+# ---------- joining ----------
+@needs_ffmpeg
+def test_far_apart_join_is_exact(client, two_tracks):
+    up = upload(client, two_tracks)
+    code, job = run_job(client, [{"filename": up["filename"], "segments": [
+        {"start": 1.0, "end": 2.5}, {"start": 8.0, "end": 10.0}]}], base_opts())
+    assert code == 200 and not job["errors"], job
+    out = job["outputs"][0]
+    assert decodes_clean(out)
+    assert duration_of(out) == pytest.approx(3.5, abs=0.12)
+    assert int(video_stream(out)["nb_frames"]) == pytest.approx(105, abs=2)
+    assert audio_stream(out)
+
+
+@needs_ffmpeg
+def test_local_keyframe_lookup_matches_the_full_map(client, two_tracks):
+    full = a.probe_keyframes(two_tracks)
+    for t in (0.4, 2.0, 3.99, 7.3, 11.5):
+        near = a.probe_previous_keyframe(two_tracks, t)
+        if near is not None:
+            assert near == pytest.approx(max(k for k in full if k <= t + 1e-6))
+    assert a.probe_previous_keyframe(two_tracks, 7.3) is not None
+
+
+# ---------- GPU-resident encode (only where this PC has a working one) ----------
+ZC = [v for v, ok in a.HW_FEATURES["zero_copy"].items() if ok]
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("vendor", ZC)
+@pytest.mark.parametrize("over", [{"outputHeight": "360"}, {"tenBit": True},
+                                  {"outputHeight": "360", "fpsMode": "30", "tenBit": True}])
+def test_gpu_pipeline_output(client, media_dir, vendor, over):
+    src = media_dir / "gpu720.mp4"
+    if not src.exists():
+        subprocess.run([FFMPEG, "-y", "-v", "error", "-f", "lavfi", "-i",
+                        "testsrc2=s=1280x720:r=60:d=4", "-c:v", "libx264",
+                        "-pix_fmt", "yuv420p", str(src)], check=True)
+    up = upload(client, src)
+    code, job = run_job(client, [{"filename": up["filename"],
+                                  "segments": [{"start": 1, "end": 3}]}],
+                        base_opts(codec="hevc", hardware=vendor, hwaccelDecode=True,
+                                  targetSizeMb=5, frameAccurateCut=True, **over))
+    assert code == 200 and not job["errors"], job
+    assert "GPU pipeline" in job["summaries"][0] and "retry" not in job["summaries"][0]
+    v = video_stream(job["outputs"][0])
+    assert v["height"] == (360 if "outputHeight" in over else 720)
+    assert ("10" in v["pix_fmt"]) is bool(over.get("tenBit"))
+    assert decodes_clean(job["outputs"][0])
+    assert duration_of(job["outputs"][0]) == pytest.approx(2, abs=0.1)
+
+
+def test_failed_gpu_pipeline_falls_back(tmp_path, monkeypatch):
+    source = tmp_path / "s.mp4"
+    source.write_bytes(b"x")
+    calls = []
+
+    def fake(_job, cmd, _duration, _progress):
+        calls.append(cmd)
+        if "-hwaccel_output_format" in cmd:
+            raise RuntimeError("surface error")
+        with open(cmd[-1], "wb") as f:
+            f.write(b"\0" * 1000)
+
+    monkeypatch.setattr(a, "run_ffmpeg_with_progress", fake)
+    monkeypatch.setattr(a, "output_decodes_ok", lambda _p: True)
+    monkeypatch.setattr(a, "AVAILABLE_ENCODERS", {"hevc_nvenc": True})
+    monkeypatch.setitem(a.HW_FEATURES, "zero_copy", {"nvidia": True})
+    info = {**SRC, "duration": 10.0, "size": 10**9, "fps": 60.0, "vbitrate": 8e5,
+            "abitrate": 0, "has_audio": False}
+    summary = a.process_clip("t", source, tmp_path / "o.mp4", [(1, 5)],
+                             base_opts(codec="hevc", hardware="nvidia", hwaccelDecode=True,
+                                       targetSizeMb=5, frameAccurateCut=True),
+                             info, tmp_path, lambda _f: None)
+    assert len(calls) == 2 and "cuda" not in calls[1]
+    assert "-pix_fmt" not in calls[0] and "-pix_fmt" in calls[1]
+    assert "retry without the GPU-only pipeline" in summary and "hevc_nvenc" in summary
+
+
+@needs_ffmpeg
+def test_capabilities_lists_gpus_and_features(client):
+    body = client.get("/api/capabilities").get_json()
+    assert isinstance(body["gpus"], list)
+    assert set(body["features"]) == {"ten_bit", "enhanced", "uhq", "zero_copy"}
+
+
+def test_swapped_gpu_invalidates_the_encoder_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(a, "ENCODER_CACHE_FILE", tmp_path / "cache.json")
+    monkeypatch.setattr(a, "HW_FEATURES", {k: {} for k in a.HW_FEATURES})
+    monkeypatch.setattr(a, "GPUS", [])
+    probed = []
+    monkeypatch.setattr(a, "_probe_vendor", lambda _f, v, _l: probed.append(v) or {
+        "encoders": {}, "ten_bit": {}, "enhanced": {}, "uhq": {}, "zero_copy": {}})
+    for driver, runs in (("1", 3), ("1", 3), ("2", 6)):
+        monkeypatch.setattr(a.gpu, "list_gpus", lambda d=driver: [{"name": "X", "driver": d}])
+        a.probe_encoders()
+        assert len(probed) == runs
+
+
+# ---------- waveform ----------
+@needs_ffmpeg
+def test_waveform(client, sample, sample_noaudio):
+    up = upload(client, sample)
+    body = client.get(f"/api/waveform/{up['filename']}").get_json()
+    assert 1000 < len(body["peaks"]) <= a.WAVE_POINTS + 1
+    assert 5 < max(body["peaks"]) <= 100
+    silent = upload(client, sample_noaudio)
+    assert client.get(f"/api/waveform/{silent['filename']}").get_json()["peaks"] == []
+    assert client.get("/api/waveform/..%2Fconfig.json").status_code == 404
+
+
+# ---------- library ----------
+@pytest.fixture
+def library(tmp_path, monkeypatch, sample):
+    root = tmp_path / "Videos"
+    (root / "Game").mkdir(parents=True)
+    (root / "Game" / "clip one.mp4").write_bytes(sample.read_bytes())
+    (root / "notes.txt").write_text("not a video")
+    (tmp_path / "secret.mp4").write_bytes(b"outside")
+    monkeypatch.setattr(a, "library_dir", lambda: root)
+    return root
+
+
+@needs_ffmpeg
+def test_library_list_and_import(client, library):
+    body = client.get("/api/library").get_json()
+    assert [i["path"] for i in body["items"]] == ["Game/clip one.mp4"]
+    assert client.get("/api/library?q=nothing").get_json()["total"] == 0
+    r = client.post("/api/library/import", json={"path": "Game/clip one.mp4"})
+    body = r.get_json()
+    assert r.status_code == 200 and body["info"]["duration"] > 5
+    # deleting the import must leave the original recording alone
+    assert client.delete(f"/api/upload/{body['filename']}").status_code == 200
+    assert (library / "Game" / "clip one.mp4").stat().st_size > 1000
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("bad", ["../secret.mp4", "notes.txt", "", None, "Game"])
+def test_library_import_refuses(client, library, bad):
+    assert client.post("/api/library/import", json={"path": bad}).status_code == 404
+
+
+def test_imported_recordings_are_dated_by_import(tmp_path):
+    f = tmp_path / f"{int(time.time() * 1000)}_old_ab.mp4"
+    f.write_bytes(b"x")
+    import os
+    os.utime(f, (1, 1))
+    assert time.time() - a._stored_at(f) < 60
+
+
+# ---------- shell actions ----------
+@needs_ffmpeg
+def test_copy_and_reveal(client, monkeypatch):
+    out = a.OUTPUT_DIR / "shell_test.mp4"
+    out.write_bytes(b"x")
+    calls = []
+    monkeypatch.setattr(a.subprocess, "run", lambda c, **k: calls.append((c, k)))
+    monkeypatch.setattr(a.subprocess, "Popen", lambda c, **k: calls.append((c, k)))
+    try:
+        assert client.post("/api/output/shell_test.mp4/copy").status_code == 200
+        assert client.post("/api/output/shell_test.mp4/reveal").status_code == 200
+        assert calls[0][1]["env"]["CLIP_FILE"] == str(out)
+        assert str(out) in calls[1][0]
+        assert client.post("/api/output/nope.mp4/copy").status_code == 404
+        assert client.post("/api/output/..%2Fconfig.json/reveal").status_code == 404
+    finally:
+        out.unlink()

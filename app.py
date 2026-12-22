@@ -29,9 +29,13 @@ import tempfile
 import threading
 import time
 import uuid
+from array import array
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
+
+import gpu
 from flask import (Flask, jsonify, render_template, request, send_file,
                    send_from_directory)
 from werkzeug.utils import secure_filename
@@ -45,9 +49,13 @@ log = logging.getLogger("clip")
 # In dev mode both are the script dir.
 FROZEN = getattr(sys, "frozen", False)
 BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-BASE_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
+PROGRAM_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
+# Everything the app writes lives here. CLIPCREATOR_DATA_DIR moves it elsewhere:
+# the tests use that to stay out of the real uploads, clips and settings.
+_DATA_OVERRIDE = os.environ.get("CLIPCREATOR_DATA_DIR", "").strip()
+BASE_DIR = Path(_DATA_OVERRIDE).resolve() if _DATA_OVERRIDE else PROGRAM_DIR
 
-APP_VERSION = "5.2.0"
+APP_VERSION = "6.0.0"
 # Filled by the optional one-shot GitHub Releases check (D1).
 UPDATE_STATE: dict = {"latest": None, "url": None, "checked": 0.0, "error": None}
 
@@ -63,14 +71,14 @@ CUSTOM_PRESETS_FILE = BASE_DIR / "custom_presets.json"
 # Settings that must never live in a saved preset: credentials and machine-specific
 # paths. Everything else goes through the same validation as config.json.
 PRESET_EXCLUDED = ("hardware", "ffmpegPath", "discordToken", "discordWebhook",
-                   "discordTokenPrefix", "discordChannelId")
+                   "discordTokenPrefix", "discordChannelId", "recordingsDir")
 # Validated-encoder cache - so the test encodes only run once per ffmpeg build.
 ENCODER_CACHE_FILE = BASE_DIR / "encoder_cache.json"
 # Thumbnail cache lives in the system temp dir - keeps output/ layout untouched.
-THUMB_DIR = Path(tempfile.gettempdir()) / "clip_creator_thumbs"
+THUMB_DIR = (BASE_DIR if _DATA_OVERRIDE else Path(tempfile.gettempdir())) / "clip_creator_thumbs"
 
 for d in (UPLOAD_DIR, OUTPUT_DIR, THUMB_DIR):
-    d.mkdir(exist_ok=True)
+    d.mkdir(parents=True, exist_ok=True)
 
 # Fixed export caps. Legacy tier identifiers are retained in saved settings.
 DISCORD_TIERS = {"free": 20, "basic": 50, "nitro": 500}
@@ -118,6 +126,9 @@ DEFAULT_CONFIG = {
     # --- phase 5 / plan rewrite ---
     "retainUploadsDays": 2,            # uploads live this long after use (0 = manual only)
     "updateCheck": True,               # check GitHub Releases once on startup (opt-out)
+    # --- v6 ---
+    "recordingsDir": "",               # library folder ("" = the Windows Videos folder)
+    "audioTracks": "first",            # first | all (mixed) | 1..8 - for multi-track recordings
 }
 
 app = Flask(__name__,
@@ -313,6 +324,9 @@ def migrate_config_file() -> None:
 
 
 # ---------- ffmpeg helpers ----------
+_WARNED_FFMPEG_DIRS: set[str] = set()
+
+
 def get_bins() -> tuple[str, str]:
     # ffmpeg must exist to do anything. Prefer the configured folder when it
     # actually contains a usable binary; otherwise fall back to PATH ("",
@@ -323,11 +337,13 @@ def get_bins() -> tuple[str, str]:
     probe_exe = "ffprobe.exe" if os.name == "nt" else "ffprobe"
     if p:
         if not os.path.isabs(p):
-            p = str(BASE_DIR / p)
+            p = str(PROGRAM_DIR / p)
         fdir = Path(p)
         if (fdir / ff_exe).is_file() and (fdir / probe_exe).is_file():
             return str(fdir / ff_exe), str(fdir / probe_exe)
-        log.warning("configured folder %s lacks ffmpeg or ffprobe - using PATH", fdir)
+        if str(fdir) not in _WARNED_FFMPEG_DIRS:    # get_bins runs on every request
+            _WARNED_FFMPEG_DIRS.add(str(fdir))
+            log.warning("configured folder %s lacks ffmpeg or ffprobe - using PATH", fdir)
     return "ffmpeg", "ffprobe"
 
 
@@ -368,7 +384,8 @@ def probe_video(path: Path) -> dict:
     streams = data.get("streams", [])
     vstream = next((s for s in streams if s["codec_type"] == "video"
                     and not s.get("disposition", {}).get("attached_pic")), None)
-    astream = next((s for s in streams if s["codec_type"] == "audio"), None)
+    astreams = [s for s in streams if s["codec_type"] == "audio"]
+    astream = astreams[0] if astreams else None
     if not vstream:
         raise RuntimeError("no video stream")
 
@@ -444,6 +461,15 @@ def probe_video(path: Path) -> dict:
         "has_audio": astream is not None,
         "acodec": astream.get("codec_name", "") if astream else "",
         "channels": int(astream.get("channels") or 2) if astream else 0,
+        # OBS and ShadowPlay can record game, mic and chat as separate tracks
+        "audio_tracks": [{
+            "title": str((a.get("tags") or {}).get("title")
+                         or (a.get("tags") or {}).get("handler_name") or ""),
+            "codec": a.get("codec_name", ""),
+            "channels": int(a.get("channels") or 2),
+        } for a in astreams],
+        "pix_fmt": vstream.get("pix_fmt", ""),
+        "rotation": rotation,
         "is_hdr": is_hdr,
         "color_transfer": color_transfer,
     }
@@ -518,6 +544,41 @@ def probe_keyframes(path: Path) -> list[float]:
     return out
 
 
+_LOCAL_KEYFRAMES: dict[tuple, float] = {}
+
+
+def probe_previous_keyframe(path: Path, start: float) -> float | None:
+    """The keyframe at or before `start`, found by seeking there and reading one
+    packet - about 0.1 s however long the file is, where the full map reads all
+    of it. None means "unsure": the caller then uses the full map."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (path.resolve(), st.st_mtime_ns, st.st_size, round(start, 3))
+    with _KEYFRAME_LOCK:
+        if key in _LOCAL_KEYFRAMES:
+            return _LOCAL_KEYFRAMES[key]
+    _, ffprobe = get_bins()
+    try:
+        r = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0",
+             "-read_intervals", f"{start:.3f}%+#1",
+             "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=20)
+        t, flags = (r.stdout or "").strip().splitlines()[0].split(",")[:2]
+        found = float(t)
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+    if "K" not in flags or found > start + 1e-6:
+        return None
+    with _KEYFRAME_LOCK:
+        if len(_LOCAL_KEYFRAMES) > 500:
+            _LOCAL_KEYFRAMES.clear()
+        _LOCAL_KEYFRAMES[key] = found
+    return found
+
+
 def keyframe_offset(path: Path, start: float, info: dict | None = None) -> float:
     """How much earlier than `start` the nearest preceding keyframe sits, in
     seconds. 0.0 when unknown or when the requested start is itself a keyframe."""
@@ -527,6 +588,9 @@ def keyframe_offset(path: Path, start: float, info: dict | None = None) -> float
     if info is not None:
         frames = info.get("keyframes")
         if frames is None:
+            previous = probe_previous_keyframe(path, start)
+            if previous is not None:
+                return max(0.0, start - previous)
             frames = probe_keyframes(path)
             with contextlib.suppress(Exception):
                 info["keyframes"] = frames
@@ -634,11 +698,26 @@ CPU_FALLBACK = {
     "hevc_nvenc": "libx265", "h264_nvenc": "libx264", "av1_nvenc": "libsvtav1",
     "hevc_qsv": "libx265", "h264_qsv": "libx264", "av1_qsv": "libsvtav1",
 }
-# Encoders that reliably support 10-bit output. AMF and the H.264
-# encoders are deliberately excluded - forcing 10-bit on them produces either a
-# pixel-format error or a corrupt stream.
+# Encoders assumed to take 10-bit before the probe has run. AMF is left out
+# because support depends on the card; see supports_ten_bit().
 TEN_BIT_ENCODERS = {"libx265", "libsvtav1", "hevc_nvenc", "av1_nvenc",
                     "hevc_qsv", "av1_qsv"}
+
+
+# What the startup probe learned about each GPU encoder, beyond "it works":
+#   ten_bit    encoder -> takes 10-bit input
+#   enhanced   encoder -> opens with the quality tuning in bitrate_mode_args()
+#   uhq        encoder -> supports NVENC's UHQ tune
+#   zero_copy  vendor  -> decode, scale and encode all stay on the GPU
+# A missing entry means "not probed": the static defaults apply and the retry
+# ladder in process_clip() covers a wrong guess.
+HW_FEATURES: dict[str, dict[str, bool]] = {
+    "ten_bit": {}, "enhanced": {}, "uhq": {}, "zero_copy": {}}
+GPUS: list[dict] = []
+
+
+def supports_ten_bit(encoder: str) -> bool:
+    return HW_FEATURES["ten_bit"].get(encoder, encoder in TEN_BIT_ENCODERS)
 
 
 def resolve_codec(opts: dict) -> str:
@@ -670,98 +749,157 @@ def _ffmpeg_fingerprint(ffmpeg: str) -> str:
         return ffmpeg
 
 
-def _test_hw_encoder(ffmpeg: str, enc: str) -> bool:
-    """Encode a few synthetic frames, then decode them back. Returns True only
-    if the result is decodable WITHOUT errors. Catches the common trap where an
-    encoder is listed by `ffmpeg -encoders` but the GPU silicon can't do it -
-    e.g. av1_amf on a pre-RDNA3 AMD GPU, which encodes to visible garbage."""
+_TEST_SOURCE = "testsrc2=s=640x480:r=30:d=1"
+
+
+def _looks_like_source(ffmpeg: str, out: Path, reference: list[str],
+                       ref_filter: str = "null", min_db: float = 22.0) -> bool:
+    """Decode `out`, require zero decode errors, and compare the picture with
+    the reference. A bad driver can write a stream that decodes cleanly yet
+    shows green or scrambled frames - only looking at the picture catches it."""
+    r = subprocess.run(
+        [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(out), *reference,
+         "-lavfi", f"[0:v]format=yuv420p[a];[1:v]{ref_filter},format=yuv420p[b];"
+                   "[a][b]psnr=stats_file=-", "-f", "null", "-"],
+        capture_output=True, text=True, timeout=45)
+    if r.returncode != 0 or (r.stderr or "").strip():
+        return False
+    values = [99.0 if v == "inf" else float(v)
+              for v in re.findall(r"psnr_avg:(inf|[\d.]+)", r.stdout or "")]
+    return bool(values) and sum(values) / len(values) >= min_db
+
+
+def _encodes(ffmpeg: str, enc: str, extra: list[str]) -> bool:
+    """Whether `enc` opens with `extra` and its output matches the source."""
     tmp = None
     try:
         with tempfile.NamedTemporaryFile(dir=THUMB_DIR, prefix=f"_enctest_{enc}_",
                                          suffix=".mp4", delete=False) as f:
             tmp = Path(f.name)
-        enc_r = subprocess.run(
+        r = subprocess.run(
             [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-             "-f", "lavfi", "-i", "testsrc2=s=640x480:r=30:d=1",
-             "-c:v", enc, "-frames:v", "24", str(tmp)],
+             "-f", "lavfi", "-i", _TEST_SOURCE, "-c:v", enc, *extra,
+             "-b:v", "6M", "-frames:v", "24", str(tmp)],
             capture_output=True, text=True, timeout=45)
-        if enc_r.returncode != 0 or not tmp.exists() or tmp.stat().st_size < 512:
-            return False
-        # decode-verify: a corrupt hardware bitstream decodes with errors even
-        # when ffmpeg exits 0, so an error-level stderr means the stream is bad.
-        dec_r = subprocess.run(
-            [ffmpeg, "-hide_banner", "-loglevel", "error",
-             "-i", str(tmp), "-f", "null", "-"],
-            capture_output=True, text=True, timeout=45)
-        if dec_r.returncode != 0:
-            return False
-        return not (dec_r.stderr or "").strip()
+        return (r.returncode == 0 and tmp.stat().st_size >= 512
+                and _looks_like_source(ffmpeg, tmp, ["-f", "lavfi", "-i", _TEST_SOURCE]))
     except Exception:
         return False
     finally:
         if tmp:
-            try:
+            with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
-def probe_encoders() -> dict[str, bool]:
+def _test_hw_encoder(ffmpeg: str, enc: str) -> bool:
+    """Encode a few synthetic frames, decode them back and compare. Catches the
+    common trap where an encoder is listed by `ffmpeg -encoders` but the GPU
+    silicon can't do it - e.g. av1_amf on a pre-RDNA3 AMD GPU, which encodes to
+    visible garbage."""
+    return _encodes(ffmpeg, enc, ["-pix_fmt", "yuv420p" if not enc.endswith("_qsv")
+                                  else "nv12"])
+
+
+def _test_zero_copy(ffmpeg: str, vendor: str, enc: str, ten_bit: bool) -> bool:
+    """Run the whole GPU-resident chain (decode, resize, encode) on a tiny H.264
+    file and compare the picture with a CPU resize of the same frames."""
+    src = out = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=THUMB_DIR, prefix=f"_zc_{vendor}_",
+                                         suffix=".mp4", delete=False) as f:
+            src = Path(f.name)
+        out = src.with_name(src.stem + "_out.mp4")
+        subprocess.run(
+            [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+             "-i", "testsrc2=s=1280x720:r=30:d=1", "-c:v", "libx264",
+             "-preset", "ultrafast", "-crf", "12", "-pix_fmt", "yuv420p", str(src)],
+            capture_output=True, timeout=45, check=True)
+        subprocess.run(
+            [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+             *gpu.pipeline_input_args(vendor), "-i", str(src),
+             "-vf", gpu.scale_filter(vendor, 640, 360, ten_bit),
+             "-c:v", enc, "-b:v", "6M", "-an", str(out)],
+            capture_output=True, timeout=45, check=True)
+        return _looks_like_source(ffmpeg, out, ["-i", str(src)],
+                                  "scale=640:360:flags=lanczos")
+    except Exception:
+        return False
+    finally:
+        for p in (src, out):
+            if p:
+                with contextlib.suppress(OSError):
+                    p.unlink(missing_ok=True)
+
+
+def _probe_vendor(ffmpeg: str, vendor: str, listed: set[str]) -> dict:
+    """Every hardware fact about one vendor, worked out by really encoding."""
+    found: dict = {"encoders": {}, "ten_bit": {}, "enhanced": {}, "uhq": {},
+                   "zero_copy": {}}
+    for enc in (e for e in HW_ENCODERS if gpu.encoder_vendor(e) == vendor):
+        ok = enc in listed and _test_hw_encoder(ffmpeg, enc)
+        found["encoders"][enc] = ok
+        if not ok:
+            continue
+        ten = not enc.startswith("h264") and _encodes(ffmpeg, enc, ["-pix_fmt", "p010le"])
+        found["ten_bit"][enc] = ten
+        pix = ["-pix_fmt", "p010le" if ten else "nv12"]
+        if enc == "av1_nvenc":
+            found["uhq"][enc] = _encodes(ffmpeg, enc, ["-preset", "p7", "-tune", "uhq",
+                                                       "-rc", "vbr", *pix])
+        tuned = bitrate_mode_args(enc, "balanced")
+        found["enhanced"][enc] = _encodes(ffmpeg, enc, tuned + pix)
+    # av1_amf is excluded from GPU decoding entirely - see do_encode()
+    usable = [e for e, ok in found["encoders"].items() if ok and e != "av1_amf"]
+    if usable:
+        enc = next((e for e in usable if e.startswith("hevc")), usable[0])
+        found["zero_copy"][vendor] = _test_zero_copy(
+            ffmpeg, vendor, enc, found["ten_bit"].get(enc, False))
+    return found
+
+
+def probe_encoders(force: bool = False) -> dict[str, bool]:
     """Determine which encoders are usable on this machine. CPU encoders are
-    trusted from the `ffmpeg -encoders` list; hardware encoders are additionally
-    validated with a real test encode (results cached per ffmpeg build)."""
+    trusted from the `ffmpeg -encoders` list; hardware encoders are validated
+    with real test encodes, one thread per vendor. Results are cached until the
+    FFmpeg build, the graphics card or its driver changes."""
     ffmpeg, _ = get_bins()
     listed: set[str] = set()
     try:
         r = subprocess.run([ffmpeg, "-hide_banner", "-encoders"],
                            capture_output=True, text=True, timeout=15)
-        out = r.stdout or ""
-        for n in CPU_ENCODERS + HW_ENCODERS:
-            if n in out:
-                listed.add(n)
+        listed = set((r.stdout or "").split()) & set(CPU_ENCODERS + HW_ENCODERS)
     except Exception as e:
         log.warning("encoder list probe failed: %s", e)
 
-    # load cached hardware-validation results (keyed to this ffmpeg binary)
-    fp = f"v2:{_ffmpeg_fingerprint(ffmpeg)}"
-    cache: dict = {}
-    try:
-        if ENCODER_CACHE_FILE.exists():
+    GPUS[:] = gpu.list_gpus()
+    fp = f"v3:{_ffmpeg_fingerprint(ffmpeg)}:{gpu.fingerprint(GPUS)}"
+    found: dict = {}
+    if not force:
+        try:
             blob = json.loads(ENCODER_CACHE_FILE.read_text(encoding="utf-8"))
-            if blob.get("fingerprint") == fp:
-                cache = blob.get("encoders", {})
-    except Exception:
-        cache = {}
+            if blob.get("fingerprint") == fp and isinstance(blob.get("encoders"), dict):
+                found = blob
+        except (OSError, ValueError, AttributeError):
+            pass
+    if not found:
+        log.info("validating hardware encoders (one-time per FFmpeg/GPU driver)")
+        found = {"fingerprint": fp, "encoders": {}, "ten_bit": {}, "enhanced": {},
+                 "uhq": {}, "zero_copy": {}}
+        if listed:
+            with ThreadPoolExecutor(len(gpu.VENDORS)) as pool:
+                for part in pool.map(lambda v: _probe_vendor(ffmpeg, v, listed), gpu.VENDORS):
+                    for key, values in part.items():
+                        found[key].update(values)
+            _atomic_write_text(ENCODER_CACHE_FILE, json.dumps(found, indent=2))
+    for key, store in HW_FEATURES.items():
+        store.clear()
+        store.update({k: bool(v) for k, v in (found.get(key) or {}).items()})
 
     result = {n: (n in listed) for n in CPU_ENCODERS}
-    pending = [n for n in HW_ENCODERS if n in listed and n not in cache]
-    if pending:
-        log.info("validating hardware encoders (one-time): %s",
-                 ", ".join(pending))
-    changed = False
-    for n in HW_ENCODERS:
-        if n not in listed:
-            result[n] = False
-            continue
-        if n in cache:
-            result[n] = bool(cache[n])
-            continue
-        ok = _test_hw_encoder(ffmpeg, n)
-        result[n] = ok
-        cache[n] = ok
-        changed = True
-        log.info("encoder test: %s -> %s", n,
-                 "OK" if ok else "FAILED (produces unusable output - disabled)")
-    if changed:
-        try:
-            ENCODER_CACHE_FILE.write_text(
-                json.dumps({"fingerprint": fp, "encoders": cache}, indent=2),
-                encoding="utf-8")
-        except Exception as e:
-            log.warning("could not write encoder cache: %s", e)
-
-    have = [n for n, ok in result.items() if ok]
-    log.info("usable encoders: %s", ", ".join(have) or "none")
+    result.update({n: n in listed and bool(found["encoders"].get(n)) for n in HW_ENCODERS})
+    log.info("graphics: %s", ", ".join(g["name"] for g in GPUS) or "none detected")
+    log.info("usable encoders: %s",
+             ", ".join(n for n, ok in result.items() if ok) or "none")
     return result
 
 
@@ -775,7 +913,7 @@ def ensure_encoders_probed(force: bool = False) -> dict[str, bool]:
         if _ENCODER_PROBED.is_set() and not force:
             return AVAILABLE_ENCODERS
         try:
-            result = probe_encoders()
+            result = probe_encoders(force)
             with _PROBE_LOCK:
                 AVAILABLE_ENCODERS.clear()
                 AVAILABLE_ENCODERS.update(result)
@@ -822,6 +960,12 @@ def verify_encoder(encoder: str) -> tuple[str, str | None]:
         return encoder, None
     if not AVAILABLE_ENCODERS or AVAILABLE_ENCODERS.get(encoder, True):
         return encoder, None
+    # A swapped card or a second GPU: another vendor may still do this codec.
+    codec = encoder.split("_", 1)[0]
+    for vendor in gpu.VENDORS:
+        other = encoder_for(codec, vendor)
+        if AVAILABLE_ENCODERS.get(other):
+            return other, f"encoder {encoder} unavailable - using {other} instead"
     fallback = CPU_FALLBACK.get(encoder, "libx264")
     return fallback, f"encoder {encoder} unavailable - falling back to {fallback}"
 
@@ -1047,16 +1191,24 @@ SPEED_LEVELS = ("quality", "balanced", "fast")
 _SPEED_PRESET = {
     "libx264":   {"quality": "slow",    "balanced": "medium",  "fast": "veryfast"},
     "libx265":   {"quality": "slow",    "balanced": "medium",  "fast": "fast"},
-    "libsvtav1": {"quality": "4",       "balanced": "6",       "fast": "10"},
+    "libsvtav1": {"quality": "4",       "balanced": "6",       "fast": "9"},
     "amf":       {"quality": "quality", "balanced": "balanced","fast": "speed"},
     "nvenc":     {"quality": "p7",      "balanced": "p5",      "fast": "p3"},
     "qsv":       {"quality": "slower",  "balanced": "medium",  "fast": "veryfast"},
 }
 
 
-def speed_preset(encoder: str, speed: str) -> str:
+# When the CPU only stands in for a GPU that has no AV1 encoder, preset 4 would
+# take about six times the clip's length at 1440p60 on a fast 8-core. Preset 7
+# is four times quicker and measured the same PSNR on that test clip.
+_SVT_STANDIN = {"quality": "7", "balanced": "8", "fast": "9"}
+
+
+def speed_preset(encoder: str, speed: str, standin: bool = False) -> str:
     """The encoder-specific -preset / -quality value for the chosen speed."""
     speed = speed if speed in SPEED_LEVELS else "quality"
+    if standin and encoder == "libsvtav1":
+        return _SVT_STANDIN[speed]
     if encoder in _SPEED_PRESET:
         return _SPEED_PRESET[encoder][speed]
     for fam in ("amf", "nvenc", "qsv"):
@@ -1065,9 +1217,10 @@ def speed_preset(encoder: str, speed: str) -> str:
     return _SPEED_PRESET["libx264"][speed]
 
 
-def quality_args(encoder: str, speed: str = "quality") -> list[str]:
+def quality_args(encoder: str, speed: str = "quality",
+                 standin: bool = False) -> list[str]:
     """CRF/CQ args - used when no size target is set."""
-    p = speed_preset(encoder, speed)
+    p = speed_preset(encoder, speed, standin)
     if encoder == "libx265":
         return ["-preset", p, "-crf", "22"]
     if encoder == "libx264":
@@ -1087,9 +1240,10 @@ def quality_args(encoder: str, speed: str = "quality") -> list[str]:
 
 
 def bitrate_mode_args(encoder: str, speed: str = "quality",
-                      multipass: bool = True, enhanced: bool = True) -> list[str]:
+                      multipass: bool = True, enhanced: bool = True,
+                      standin: bool = False) -> list[str]:
     """Per-encoder tuning for bitrate-targeted (size-capped) encoding."""
-    p = speed_preset(encoder, speed)
+    p = speed_preset(encoder, speed, standin)
     if encoder == "libx265":
         return ["-preset", p,
                 "-x265-params", "aq-mode=3:psy-rd=2.0:psy-rdoq=1.0"]
@@ -1100,7 +1254,8 @@ def bitrate_mode_args(encoder: str, speed: str = "quality",
     if encoder.endswith("_nvenc"):
         # UHQ needed ~11% fewer bits than HQ in VMAF tests. GPUs without it
         # fail to open the encoder and the retry (enhanced=False) uses HQ.
-        uhq = encoder == "av1_nvenc" and enhanced and speed == "quality"
+        uhq = (encoder == "av1_nvenc" and enhanced and speed == "quality"
+               and HW_FEATURES["uhq"].get(encoder, True))
         args = ["-preset", p, "-tune", "uhq" if uhq else "hq", "-rc", "vbr"]
         if enhanced and speed != "fast":
             args += ["-rc-lookahead", "24" if speed == "quality" else "12",
@@ -1114,9 +1269,15 @@ def bitrate_mode_args(encoder: str, speed: str = "quality",
         return args
     if encoder.endswith("_amf"):
         args = ["-quality", p, "-usage", "transcoding", "-rc", "vbr_peak"]
-        if enhanced and speed != "fast" and multipass:
-            args += ["-preanalysis", "1", "-pa_lookahead_buffer_depth",
-                     "24" if speed == "quality" else "12"]
+        if enhanced and speed != "fast":
+            # AMD's recommended transcoding set (AMF wiki, "Recommended FFmpeg
+            # Encoder Settings"): adaptive quantization, then pre-analysis.
+            args += (["-aq_mode", "caq"] if encoder == "av1_amf" else ["-vbaq", "1"])
+            args += ["-high_motion_quality_boost_enable", "1"]
+            if multipass:
+                args += ["-preanalysis", "1", "-pa_taq_mode", "2",
+                         "-pa_lookahead_buffer_depth",
+                         "40" if speed == "quality" else "16"]
         return args
     if encoder.endswith("_qsv") and enhanced and speed != "fast" and multipass:
         return ["-preset", p, "-extbrc", "1", "-look_ahead_depth",
@@ -1159,7 +1320,7 @@ def structural_args(encoder: str, codec: str, opts: dict,
 
     # B-frames where supported. av1_amf has limited B-frame support; av1_nvenc
     # picks its own (UHQ tune refuses to open with -bf 3).
-    if codec in ("h264", "hevc"):
+    if codec in ("h264", "hevc") and encoder != "hevc_amf":   # AMF HEVC has none
         args += ["-bf", "3"]
         if encoder in ("libx264", "libx265"):
             args += ["-refs", "4"]
@@ -1173,6 +1334,7 @@ JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
 JOBS_CAP = 50
 DURATION_RE = re.compile(r"time=(\d+):(\d+):(\d+\.\d+)")
+SPEED_RE = re.compile(r"speed=\s*([\d.]+)x")
 
 # Concurrency cap - limits how many jobs encode at once. Sized once at startup.
 _MAX_CONCURRENT = int(load_config().get("maxConcurrentJobs", 2) or 2)
@@ -1230,6 +1392,7 @@ def _register_job(job_id: str, items: list, opts: dict,
             "total": len(items), "outputs": [], "errors": [], "summaries": [],
             "captions": {}, "items": list(items),
             "proc": None, "cancel_requested": False, "log": [],
+            "started": None, "speed": None,
             "created": time.time(), "signature": signature, "details": details,
         }
 
@@ -1318,6 +1481,9 @@ def run_ffmpeg_with_progress(job_id: str, cmd: list[str], duration: float,
         if m and duration > 0:
             t = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
             on_progress(min(1.0, t / duration))
+            sp = SPEED_RE.search(line)
+            if sp:
+                update_job(job_id, speed=float(sp[1]))
     proc.wait()
     with JOBS_LOCK:
         if job_id in JOBS:
@@ -1329,62 +1495,112 @@ def run_ffmpeg_with_progress(job_id: str, cmd: list[str], duration: float,
         raise RuntimeError("".join(last_err)[-1200:])
 
 
-def input_args(ffmpeg: str, input_path: Path, start: float,
-               duration: float, hwaccel: bool = False,
-               multi: bool = False) -> list[str]:
-    """Common ffmpeg prefix. -ss before -i = fast seek. -fflags +genpts repairs
-    bad PTS from some game-capture tools. -hwaccel auto (placed before -i) lets
-    ffmpeg GPU-decode the input, falling back to software silently if it can't.
+def input_args(ffmpeg: str, windows: list[tuple[float, float]], input_path: Path,
+               decode: list[str] | None = None) -> list[str]:
+    """Common ffmpeg prefix: one seeked input per window. -ss before -i = fast
+    seek. -fflags +genpts repairs bad PTS from some game-capture tools.
 
-    Note: only -hwaccel auto is passed. -hwaccel_output_format does NOT accept
-    'auto' (ffmpeg errors out and disables hwaccel entirely); leaving it unset
-    lets ffmpeg download decoded frames to a software format, which is what the
-    software -vf filter chain needs anyway.
-
-    When `multi` is set the whole file is decoded (no -ss/-t): the
-    -filter_complex trim graph does the cutting itself."""
+    `decode` holds the decoder options for each input: ["-hwaccel", "auto"]
+    decodes on the GPU and downloads the frames (falling back to software
+    silently), gpu.pipeline_input_args() keeps the frames on the GPU."""
     args = [ffmpeg, "-y", "-hide_banner", "-loglevel", "warning", "-stats",
             "-fflags", "+genpts"]
-    if hwaccel:
-        args += ["-hwaccel", "auto"]
-    if multi:
-        args += ["-i", str(input_path)]
-    else:
-        args += ["-ss", f"{start:.3f}", "-i", str(input_path),
-                 "-t", f"{duration:.3f}"]
+    for start, end in windows:
+        args += [*(decode or []), "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}",
+                 "-i", str(input_path)]
     return args
 
 
-def build_video_graph(segments: list[tuple[float, float]],
-                      vfx: list[str]) -> tuple[str, list[str]]:
+MAX_INPUTS = 8
+
+
+def plan_windows(segments: list[tuple[float, float]], join_gap: float = 3.0,
+                 max_inputs: int = MAX_INPUTS) -> tuple[
+                     list[tuple[float, float]], list[tuple[int, float, float]]]:
+    """Group keep-segments into the parts of the file worth opening, so joining
+    two moments of an hour-long recording doesn't decode the hour between them.
+
+    Returns (windows, placed): windows are (start, end) in the source; placed is
+    (window index, start, end) per segment, relative to its window. Segments
+    closer than `join_gap` share a window, and the narrowest gaps are bridged
+    once there are more than `max_inputs`."""
+    windows: list[list[float]] = []
+    for s, e in sorted(segments):
+        if windows and s - windows[-1][1] <= join_gap:
+            windows[-1][1] = max(windows[-1][1], e)
+        else:
+            windows.append([s, e])
+    while len(windows) > max(1, max_inputs):
+        i = min(range(len(windows) - 1), key=lambda k: windows[k + 1][0] - windows[k][1])
+        windows[i][1] = windows.pop(i + 1)[1]
+    placed = []
+    for s, e in segments:
+        i = next(k for k, w in enumerate(windows) if w[0] <= s and e <= w[1])
+        placed.append((i, s - windows[i][0], e - windows[i][0]))
+    # a little slack after each window: the trim filter makes the exact cut
+    return [(w[0], w[1] + 0.25) for w in windows], placed
+
+
+def audio_track_indices(opts: dict, info: dict) -> list[int]:
+    """Which source audio tracks the clip uses, as 0-based indices."""
+    count = len(info.get("audio_tracks") or []) or (1 if info.get("has_audio") else 0)
+    choice = str(opts.get("audioTracks", "first"))
+    if choice == "all":
+        return list(range(count))
+    if choice.isdigit() and 1 <= int(choice) <= count:
+        return [int(choice) - 1]
+    return [0] if count else []
+
+
+def audio_source(input_index: int, tracks: list[int] | tuple[int, ...]) -> str:
+    """The start of an audio chain: one track, or several mixed at full level."""
+    pads = "".join(f"[{input_index}:a:{t}]" for t in tracks)
+    return pads + (f"amix=inputs={len(tracks)}:normalize=0," if len(tracks) > 1 else "")
+
+
+def audio_chain_args(tracks: list[int], afx: list[str]) -> list[str]:
+    """Mapping plus filters for the audio of a single-input encode."""
+    if len(tracks) > 1:
+        return ["-filter_complex", audio_source(0, tracks) + ",".join(afx or ["anull"])
+                + "[aout]", "-map", "[aout]"]
+    args = ["-map", f"0:a:{tracks[0]}"] if tracks else []
+    return args + (["-af", ",".join(afx)] if tracks and afx else [])
+
+
+def build_video_graph(segments: list[tuple[float, float]], vfx: list[str],
+                      placed: list[tuple[int, float, float]] | None = None
+                      ) -> tuple[str, list[str]]:
     """Video-only -filter_complex: trim each keep-segment, concat them, then run
     the FULL_ENCODE video filter chain. Returns (graph, ["-map", "[vout]"])."""
-    n = len(segments)
+    placed = placed or [(0, s, e) for s, e in segments]
     parts: list[str] = []
     ins: list[str] = []
-    for i, (s, e) in enumerate(segments):
-        parts.append(f"[0:V:0]trim={s:.3f}:{e:.3f},setpts=PTS-STARTPTS[v{i}]")
-        ins.append(f"[v{i}]")
-    parts.append("".join(ins) + f"concat=n={n}:v=1:a=0[cv]")
+    for n, (i, s, e) in enumerate(placed):
+        parts.append(f"[{i}:V:0]trim={s:.3f}:{e:.3f},setpts=PTS-STARTPTS[v{n}]")
+        ins.append(f"[v{n}]")
+    parts.append("".join(ins) + f"concat=n={len(placed)}:v=1:a=0[cv]")
     parts.append("[cv]" + (",".join(vfx) if vfx else "null") + "[vout]")
     return ";".join(parts), ["-map", "[vout]"]
 
 
 def build_av_graph(segments: list[tuple[float, float]], vfx: list[str],
-                   afx: list[str]) -> tuple[str, list[str], list[str]]:
+                   afx: list[str],
+                   placed: list[tuple[int, float, float]] | None = None,
+                   tracks: list[int] | tuple[int, ...] = (0,)
+                   ) -> tuple[str, list[str], list[str]]:
     """Video+audio -filter_complex: trim+concat both streams, run the video
     filter chain, and run the audio filter chain `afx` (loudnorm, volume boost).
     The audio chain has to live in the graph because -af cannot coexist with
     -filter_complex. Returns (graph, video_map, audio_map)."""
-    n = len(segments)
+    placed = placed or [(0, s, e) for s, e in segments]
     parts: list[str] = []
     ins: list[str] = []
-    for i, (s, e) in enumerate(segments):
-        parts.append(f"[0:V:0]trim={s:.3f}:{e:.3f},setpts=PTS-STARTPTS[v{i}]")
-        parts.append(f"[0:a:0]atrim={s:.3f}:{e:.3f},asetpts=PTS-STARTPTS[a{i}]")
-        ins.append(f"[v{i}]")
-        ins.append(f"[a{i}]")
-    parts.append("".join(ins) + f"concat=n={n}:v=1:a=1[cv][ca]")
+    for n, (i, s, e) in enumerate(placed):
+        parts.append(f"[{i}:V:0]trim={s:.3f}:{e:.3f},setpts=PTS-STARTPTS[v{n}]")
+        parts.append(f"{audio_source(i, tracks)}atrim={s:.3f}:{e:.3f},"
+                     f"asetpts=PTS-STARTPTS[a{n}]")
+        ins.append(f"[v{n}][a{n}]")
+    parts.append("".join(ins) + f"concat=n={len(placed)}:v=1:a=1[cv][ca]")
     parts.append("[cv]" + (",".join(vfx) if vfx else "null") + "[vout]")
     if afx:
         parts.append("[ca]" + ",".join(afx) + "[aout]")
@@ -1560,13 +1776,16 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
 
     volume_db = resolve_volume_db(opts.get("volumeBoost", "none"))
     afx = audio_filters(bool(opts.get("normalizeAudio", True)), volume_db)
+    tracks = audio_track_indices(opts, info)
+    if len(tracks) > 1 and not afx:
+        afx = ["alimiter=limit=0.95:level=false"]     # summed tracks can clip
 
     # ---- PASSTHROUGH / STREAM_COPY_CUT: the video is never re-encoded ----
     if mode in ("PASSTHROUGH", "STREAM_COPY_CUT"):
         passthrough = mode == "PASSTHROUGH"
         label = "passthrough" if passthrough else "stream-copy cut"
         set_stage(job_id, "passthrough" if passthrough else "stream_copy")
-        redo_audio = bool(info.get("has_audio") and afx)
+        redo_audio = bool(info.get("has_audio") and (afx or tracks != [0]))
         source = input_path
         base = [ffmpeg, "-y", "-hide_banner", "-loglevel", "warning", "-stats"]
         if not passthrough:
@@ -1574,7 +1793,8 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
             # for game capture). avoid_negative_ts make_zero => plays from frame 1.
             cut = temp_dir / f"cut-{output_path.name}" if redo_audio else candidate
             cmd = base + ["-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", str(input_path),
-                          "-map", "0:V:0", "-map", "0:a:0?", "-c", "copy",
+                          "-map", "0:V:0", "-map", "0:a?" if redo_audio else "0:a:0?",
+                          "-c", "copy",
                           "-avoid_negative_ts", "make_zero", str(cut)]
             log.info("[%s] ffmpeg: %s", job_id, " ".join(cmd))
             run_ffmpeg_with_progress(job_id, cmd, duration, on_progress)
@@ -1587,14 +1807,15 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
             container = opts.get("container", "mp4")
             aud_enc, _ = resolve_audio_codec(opts.get("audioCodec", "aac"),
                                              container, kbps)
-            cmd = (base + ["-i", str(source), "-map", "0:V:0", "-map", "0:a:0",
-                           "-c:v", "copy", "-c:a", aud_enc, "-b:a", f"{kbps}k",
-                           "-af", ",".join(afx)] + audio_output_args(info)
+            cmd = (base + ["-i", str(source), "-map", "0:V:0"]
+                   + audio_chain_args(tracks, afx)
+                   + ["-c:v", "copy", "-c:a", aud_enc, "-b:a", f"{kbps}k"]
+                   + audio_output_args(info)
                    + (["-movflags", "+faststart"] if container == "mp4" else [])
                    + [str(candidate)])
             log.info("[%s] ffmpeg: %s", job_id, " ".join(cmd))
             run_ffmpeg_with_progress(job_id, cmd, duration, on_progress)
-            reason += "; audio re-encoded for loudness/volume"
+            reason += "; audio re-encoded for loudness/volume/tracks"
         elif passthrough:
             shutil.copy2(input_path, candidate)
         if job_cancelled(job_id):
@@ -1665,6 +1886,10 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
     if verify_note:
         notes.append(verify_note)
     notes.append(f"selected encoder {encoder} ({enc_reason})")
+    # The CPU is only standing in for a GPU: don't also give it the slowest preset.
+    cpu_wanted = (opts.get("encoderQualityMode") == "software_always"
+                  or opts.get("hardware") == "cpu")
+    windows, placed = plan_windows(segments)
 
     # audio codec + args - EBU R128 loudness normalization keeps clips at a
     # consistent volume across different source games.
@@ -1676,8 +1901,10 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
     # instead - see build_av_graph().
     if info.get("has_audio"):
         aargs = ["-c:a", aud_enc, "-b:a", f"{audio_kbps}k"] + audio_output_args(info)
-        if afx and not multi:
-            aargs += ["-af", ",".join(afx)]
+        if len(tracks) > 1:
+            notes.append(f"audio: {len(tracks)} tracks mixed")
+        elif tracks != [0]:
+            notes.append(f"audio: source track {tracks[0] + 1}")
         if opts.get("normalizeAudio", True):
             notes.append("audio: applying EBU R128 loudness normalization "
                          "(-16 LUFS)")
@@ -1696,7 +1923,8 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
 
     def do_encode(enc: str, rate: float | None,
                   enhanced: bool = True, allow_hw_decode: bool = True,
-                  allow_file_passes: bool = True) -> list[str]:
+                  allow_file_passes: bool = True,
+                  allow_zero_copy: bool = True) -> list[str]:
         """Run FULL_ENCODE with encoder `enc`, writing the candidate. Returns a
         list of notes. Every encoder-dependent choice (10-bit, hwaccel, filter
         graph, rate-control, two-pass) is rebuilt here so the CPU-fallback
@@ -1707,7 +1935,7 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
         # Forcing yuv420p10le on an encoder that can't (e.g. av1_amf) yields a
         # pixel-format error or a corrupt stream.
         ten = (bool(opts.get("tenBit")) and codec in ("hevc", "av1")
-               and enc in TEN_BIT_ENCODERS)
+               and supports_ten_bit(enc))
         if opts.get("tenBit") and codec in ("hevc", "av1") and not ten:
             en.append(f"10-bit requested but encoder {enc} does not support "
                       f"it - using 8-bit")
@@ -1727,20 +1955,33 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
         elif use_hw and is_hdr and not ten and opts.get("hdrToneMap", True):
             use_hw = False
             en.append("hwaccel skipped: HDR->SDR tone mapping active")
-        elif use_hw:
-            en.append("hwaccel: auto")
 
         vfx, vfx_notes = build_filters(opts, info, source_height,
                                        target_height, video_kbps, codec, ten)
         en += vfx_notes
 
+        # When no step needs the CPU, keep the frames on the GPU end to end.
+        decode = ["-hwaccel", "auto"] if use_hw else []
+        zero_copy = None
+        vendor = gpu.encoder_vendor(enc)
+        if (use_hw and allow_zero_copy and not multi
+                and HW_FEATURES["zero_copy"].get(vendor) and gpu.source_supported(info)):
+            zero_copy = gpu.translate_filters(vfx, vendor, info, ten)
+        if zero_copy is not None:
+            vfx, decode = zero_copy, gpu.pipeline_input_args(vendor)
+            en.append("GPU pipeline: decode, scale and encode on the graphics card")
+        elif use_hw:
+            en.append("hwaccel: auto")
+
         speed = str(opts.get("encodeSpeed", "quality"))
         if speed not in SPEED_LEVELS:
             speed = "quality"
-        en.append(f"encode speed: {speed} (preset {speed_preset(enc, speed)})")
+        standin = enc == "libsvtav1" and not cpu_wanted
+        en.append(f"encode speed: {speed} (preset {speed_preset(enc, speed, standin)}"
+                  + (", quicker because the CPU stands in for the GPU)" if standin else ")"))
         multipass = bool(opts.get("twoPass", True))
         if rate is not None:
-            va = bitrate_mode_args(enc, speed, multipass, enhanced) + ["-b:v", f"{int(rate)}k"]
+            va = bitrate_mode_args(enc, speed, multipass, enhanced, standin) + ["-b:v", f"{int(rate)}k"]
             en.append(f"video rate target {rate:.0f} kbps")
             # SVT-AV1 rejects -maxrate outside CRF mode ("Max Bitrate only
             # supported with CRF mode"); it does its own VBR rate control from
@@ -1755,7 +1996,7 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
                 va += ["-maxrate", f"{int(rate * peak)}k",
                        "-bufsize", f"{int(rate * buffer)}k"]
         else:
-            va = quality_args(enc, speed)
+            va = quality_args(enc, speed, standin)
             # CRF/CQP mode: cap peak bitrate so a complex clip can't balloon.
             mult = min(5.0, max(1.0, float(
                 opts.get("crfMaxrateMultiplier", 2.0) or 2.0)))
@@ -1764,6 +2005,10 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
             en.append(f"CRF mode: maxrate ceiling = {mr} kbps "
                       f"(multiplier={mult})")
         va += structural_args(enc, codec, opts, target_fps or fps, duration, ten)
+        if zero_copy is not None:
+            # the frames are GPU surfaces: -pix_fmt would drag them back to the CPU
+            at = va.index("-pix_fmt")
+            del va[at:at + 2]
         if duration >= 3.0:
             en.append(f"keyframe: {gop_seconds(codec)}s GOP, 1s min interval "
                       "(encoder scene-cut)")
@@ -1779,23 +2024,26 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
         vf_arg = ["-vf", ",".join(vfx)] if vfx else []
         if multi:
             if info.get("has_audio"):
-                pass_graph, pass_map, _ = build_av_graph(segments, vfx, [])
+                pass_graph, pass_map, _ = build_av_graph(
+                    segments, vfx, [], placed, tracks)
                 pass1_filter = ["-filter_complex", pass_graph + ";[ca]anullsink"] + pass_map
-                avgraph, avvmap, avamap = build_av_graph(segments, vfx, afx)
+                avgraph, avvmap, avamap = build_av_graph(
+                    segments, vfx, afx, placed, tracks)
                 final_filter = ["-filter_complex", avgraph] + avvmap
                 final_amap = avamap
             else:
-                vgraph, vmap = build_video_graph(segments, vfx)
+                vgraph, vmap = build_video_graph(segments, vfx, placed)
                 pass1_filter = ["-filter_complex", vgraph] + vmap
                 final_filter, final_amap = pass1_filter, []
         else:
             pass1_filter = final_filter = ["-map", "0:V:0"] + vf_arg
-            final_amap = ["-map", "0:a:0"] if info.get("has_audio") else []
+            final_amap = audio_chain_args(tracks, afx) if info.get("has_audio") else []
 
+        sources = windows if multi else [(start, start + duration)]
         if tp:
             passlog = str(temp_dir / f"{output_path.stem}-ffpass")
             set_stage(job_id, "pass1")
-            cmd1 = (input_args(ffmpeg, input_path, start, duration, use_hw, multi)
+            cmd1 = (input_args(ffmpeg, sources, input_path, decode)
                     + pass1_filter + ["-c:v", enc] + va
                     + ["-pass", "1", "-passlogfile", passlog,
                        "-an", "-f", "null", os.devnull])
@@ -1809,7 +2057,7 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
             if job_cancelled(job_id):
                 raise JobCancelled()
             set_stage(job_id, "pass2")
-            cmd2 = (input_args(ffmpeg, input_path, start, duration, use_hw, multi)
+            cmd2 = (input_args(ffmpeg, sources, input_path, decode)
                     + final_filter + ["-c:v", enc] + va
                     + ["-pass", "2", "-passlogfile", passlog]
                     + final_amap + aargs + movflags + [str(candidate)])
@@ -1819,7 +2067,7 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
             en.append("two-pass encode")
         else:
             set_stage(job_id, "single_pass")
-            cmd = (input_args(ffmpeg, input_path, start, duration, use_hw, multi)
+            cmd = (input_args(ffmpeg, sources, input_path, decode)
                    + final_filter + ["-c:v", enc] + va
                    + final_amap + aargs + movflags + [str(candidate)])
             log.info("[%s] ffmpeg single-pass: %s", job_id, " ".join(cmd))
@@ -1837,13 +2085,15 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
 
     rate = video_kbps
     size_retries = 0
-    enhanced = True
+    enhanced = HW_FEATURES["enhanced"].get(encoder, True)
+    zero_copy_ok = True
     hw_decode = bool(opts.get("hwaccelDecode", True)) and encoder != "av1_amf"
     file_passes = True
     while True:
         candidate.unlink(missing_ok=True)
         try:
-            attempt = do_encode(encoder, rate, enhanced, hw_decode, file_passes)
+            attempt = do_encode(encoder, rate, enhanced, hw_decode, file_passes,
+                                zero_copy_ok)
             if job_cancelled(job_id):
                 raise JobCancelled()
             size = candidate.stat().st_size if candidate.exists() else 0
@@ -1856,7 +2106,11 @@ def process_clip(job_id: str, input_path: Path, output_path: Path,
                     raise RuntimeError("output failed decode verification")
         except RuntimeError as exc:
             log.warning("[%s] %s attempt failed: %s", job_id, encoder, str(exc)[-400:])
-            if hw_decode:
+            if (zero_copy_ok and hw_decode and not multi
+                    and HW_FEATURES["zero_copy"].get(gpu.encoder_vendor(encoder))):
+                zero_copy_ok = False
+                notes.append("retry without the GPU-only pipeline")
+            elif hw_decode:
                 hw_decode = False
                 notes.append("retry with software decoding")
             elif encoder in HW_ENCODERS:
@@ -1966,7 +2220,7 @@ def run_job(job_id: str, items: list[dict], opts: dict) -> None:
         if job_cancelled(job_id):
             update_job(job_id, status="cancelled", stage="cancelled")
             return
-        update_job(job_id, status="running")
+        update_job(job_id, status="running", started=time.time())
         temp_dir = Path(tempfile.mkdtemp(prefix=f".clip_{job_id}_", dir=OUTPUT_DIR))
 
         for i, item in enumerate(items):
@@ -2304,7 +2558,13 @@ def _coerce_config_value(key, value):
         if s in ("false", "0", "no", "off", ""):
             return False, None
         return None, f"{key} must be a boolean"
-    if key in ("discordChannelId", "discordWebhook", "discordToken", "ffmpegPath"):
+    if key == "audioTracks":
+        v = str(value).strip().lower()
+        if v in ("first", "all") or (v.isdigit() and 1 <= int(v) <= 8):
+            return v, None
+        return None, "audioTracks must be first/all or a track number 1-8"
+    if key in ("discordChannelId", "discordWebhook", "discordToken", "ffmpegPath",
+               "recordingsDir"):
         return str(value) if value is not None else "", None
     return value, None
 
@@ -2429,6 +2689,22 @@ def api_upload():
     return jsonify({"filename": name, "info": info})
 
 
+def planned_encoder(opts: dict) -> tuple[str, str | None]:
+    """The encoder a re-encode would start with, and a note worth showing when
+    the work lands on the CPU although a GPU was expected."""
+    codec = resolve_codec(opts)
+    encoder, _, _ = pick_encoder(codec, opts.get("hardware", "auto"),
+                                 opts.get("encoderQualityMode", "auto"))
+    encoder, _ = verify_encoder(encoder)
+    if (encoder in CPU_ENCODERS and _ENCODER_PROBED.is_set()
+            and opts.get("encoderQualityMode") != "software_always"
+            and opts.get("hardware") != "cpu"):
+        label = {"h264": "H.264", "hevc": "HEVC", "av1": "AV1"}[codec]
+        return encoder, (f"No GPU on this PC encodes {label}, so this clip uses the "
+                         "CPU and takes longer.")
+    return encoder, None
+
+
 @app.post("/api/predict")
 def api_predict():
     """Read-only mode/size prediction for the editor. Uses the same config
@@ -2480,8 +2756,13 @@ def api_predict():
         elif mode == "FULL_ENCODE" and target_mb > 0:
             predicted = target_mb          # the encode is aimed at the cap
         fits = (predicted <= target_mb) if (predicted is not None and target_mb > 0) else None
+        encoder = note = None
+        if mode == "FULL_ENCODE":
+            encoder, note = planned_encoder(merged)
         out.append({
             "filename": fname,
+            "encoder": encoder,
+            "encoder_note": note,
             "mode": mode,
             "reason": reason,
             "predicted_mb": round(float(predicted), 2) if predicted is not None else None,
@@ -2705,6 +2986,7 @@ def build_job_opts(cfg: dict, data_opts: dict | None = None) -> dict:
         "denoiseStrength": cfg.get("denoiseStrength", "light"),
         "crfMaxrateMultiplier": float(cfg.get("crfMaxrateMultiplier", 2.0) or 2.0),
         "volumeBoost": cfg.get("volumeBoost", "none"),
+        "audioTracks": cfg.get("audioTracks", "first"),
         "discordTier": tier,
     }
     if data_opts is not None:
@@ -2778,7 +3060,7 @@ def api_process():
         "codec": job_codec,
         "container": job_opts["container"],
         "targetMb": job_opts["targetSizeMb"],
-        "hardware": resolve_hardware(job_opts["hardware"], job_codec),
+        "hardware": (gpu.encoder_vendor(planned_encoder(job_opts)[0]) or "cpu"),
         "encoderQualityMode": job_opts["encoderQualityMode"],
         "twoPass": job_opts["twoPass"],
         "outputHeight": job_opts["outputHeight"],
@@ -2894,6 +3176,10 @@ def _single_flight(key: str):
         yield
 
 
+# A folder of recordings asks for dozens of thumbnails at once.
+_THUMB_SLOTS = threading.BoundedSemaphore(4)
+
+
 def _thumbnail_for(src: Path) -> Path | None:
     """Extract (and cache) a single JPG frame from a video. Cache key includes
     mtime + size so a regenerated output gets a fresh thumbnail."""
@@ -2913,7 +3199,8 @@ def _thumbnail_for(src: Path) -> Path | None:
                    "-ss", seek, "-i", str(src), "-frames:v", "1",
                    "-vf", "scale=320:-2", str(tmp)]
             try:
-                r = subprocess.run(cmd, capture_output=True, timeout=30)
+                with _THUMB_SLOTS:
+                    r = subprocess.run(cmd, capture_output=True, timeout=30)
             except Exception:
                 tmp.unlink(missing_ok=True)
                 return None
@@ -2922,6 +3209,213 @@ def _thumbnail_for(src: Path) -> Path | None:
                 return out
             tmp.unlink(missing_ok=True)  # don't serve a partial/empty thumbnail
         return None
+
+
+# ---------- waveform ----------
+WAVE_POINTS = 2400
+_WAVE_RATE = 8000
+
+
+def _waveform_for(src: Path, duration: float) -> list[int] | None:
+    """Peak level (0-100) of the first audio track in evenly spaced buckets.
+    Cached as JSON next to the thumbnails."""
+    st = src.stat()
+    out = THUMB_DIR / f"wave_{src.stem}_{int(st.st_mtime * 1000)}_{st.st_size}.json"
+    with _single_flight(f"wave:{out.name}"):
+        try:
+            return json.loads(out.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        ffmpeg, _ = get_bins()
+        # at least 5 ms per bucket, so a very short clip still has samples in each
+        points = max(1, min(WAVE_POINTS, int(duration * 200)))
+        step = max(1, math.ceil(duration * _WAVE_RATE / points))
+        peaks: list[int] = []
+        try:
+            proc = subprocess.Popen(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-vn", "-i", str(src),
+                 "-map", "0:a:0", "-ac", "1", "-ar", str(_WAVE_RATE),
+                 "-f", "s16le", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            assert proc.stdout is not None
+            with proc:
+                while chunk := proc.stdout.read(step * 2):
+                    samples = array("h", chunk[:len(chunk) // 2 * 2])
+                    if samples:
+                        peaks.append(round(max(max(samples), -min(samples)) / 327.68))
+            if proc.returncode != 0 or not peaks:
+                return None
+        except (OSError, ValueError):
+            return None
+        _atomic_write_text(out, json.dumps(peaks))
+        return peaks
+
+
+@app.get("/api/waveform/<path:filename>")
+def api_waveform(filename):
+    """Audio peaks for the timeline. An empty list means there is no audio."""
+    src = safe_inside(UPLOAD_DIR, filename)
+    if not src or not src.is_file():
+        return jsonify({"error": "upload not found"}), 404
+    try:
+        info = probe_video(src)
+    except Exception as e:
+        return jsonify({"error": f"probe failed: {e}"}), 400
+    peaks = _waveform_for(src, info["duration"]) if info["has_audio"] else []
+    return jsonify({"duration": info["duration"], "peaks": peaks or []})
+
+
+# ---------- recordings library ----------
+VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".flv", ".ts", ".m4v"}
+_LIBRARY_MAX_FILES = 5000
+
+
+def _windows_videos_dir() -> Path:
+    """The real Videos folder, which OneDrive or the user may have moved."""
+    if os.name == "nt":
+        import winreg
+        with contextlib.suppress(OSError), winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as k:
+            return Path(os.path.expandvars(winreg.QueryValueEx(k, "My Video")[0]))
+    return Path.home() / "Videos"
+
+
+def library_dir() -> Path:
+    configured = str(load_config().get("recordingsDir", "") or "").strip()
+    return Path(configured) if configured else _windows_videos_dir()
+
+
+def _scan_recordings(root: Path, depth: int = 4) -> list[dict]:
+    """Video files under `root`, newest first. Bounded in depth and count, so
+    pointing it at a whole drive cannot hang the page."""
+    found: list[dict] = []
+    own = {UPLOAD_DIR.resolve(), OUTPUT_DIR.resolve()}
+    stack = [(root, 0)]
+    while stack and len(found) < _LIBRARY_MAX_FILES:
+        folder, level = stack.pop()
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    if (level < depth and not e.name.startswith((".", "$"))
+                            and Path(e.path).resolve() not in own):
+                        stack.append((Path(e.path), level + 1))
+                elif Path(e.name).suffix.lower() in VIDEO_EXTS:
+                    st = e.stat()
+                    if st.st_size:
+                        rel = Path(e.path).relative_to(root)
+                        found.append({"path": rel.as_posix(), "name": e.name,
+                                      "folder": rel.parent.as_posix().strip("."),
+                                      "size": st.st_size, "mtime": st.st_mtime})
+            except OSError:
+                continue
+    found.sort(key=lambda f: f["mtime"], reverse=True)
+    return found
+
+
+@app.get("/api/library")
+def api_library():
+    """Recent recordings from the configured folder."""
+    root = library_dir()
+    if not root.is_dir():
+        return jsonify({"dir": str(root), "exists": False, "items": [], "total": 0})
+    q = (request.args.get("q") or "").strip().lower()
+    items = [f for f in _scan_recordings(root) if q in f["path"].lower()]
+    limit = max(1, min(200, request.args.get("limit", 24, type=int)))
+    offset = max(0, request.args.get("offset", 0, type=int))
+    return jsonify({"dir": str(root), "exists": True, "total": len(items),
+                    "items": items[offset:offset + limit]})
+
+
+def _library_file(rel) -> Path | None:
+    path = safe_inside(library_dir(), str(rel or ""))
+    ok = path and path.is_file() and path.suffix.lower() in VIDEO_EXTS
+    return path if ok else None
+
+
+@app.get("/api/library/thumb/<path:rel>")
+def api_library_thumb(rel):
+    src = _library_file(rel)
+    if not src:
+        return jsonify({"error": "recording not found"}), 404
+    thumb = _thumbnail_for(src)
+    if not thumb:
+        return jsonify({"error": "thumbnail generation failed"}), 500
+    return send_file(thumb, mimetype="image/jpeg", max_age=86400)
+
+
+@app.post("/api/library/import")
+def api_library_import():
+    """Open a recording without uploading it. On the same drive this is a hard
+    link - instant, no extra space, and removing it later never touches the
+    original. On another drive the file is copied."""
+    if not ffmpeg_status()["ok"]:
+        return _ffmpeg_missing_response()
+    body = request.get_json(silent=True)
+    src = _library_file(body.get("path")) if isinstance(body, dict) else None
+    if not src:
+        return jsonify({"error": "recording not found"}), 404
+    name = _upload_filename(src.name) or _upload_filename("recording" + src.suffix)
+    dest = UPLOAD_DIR / name
+    linked = True
+    try:
+        os.link(src, dest)
+    except OSError:
+        linked = False
+        if not _has_room_for(src.stat().st_size):
+            return jsonify({"error": "not enough free disk space on the "
+                                     "uploads volume"}), 507
+        try:
+            shutil.copy2(src, dest)
+        except OSError as e:
+            dest.unlink(missing_ok=True)
+            return jsonify({"error": f"could not copy the recording: {e}"}), 400
+    try:
+        info = probe_video(dest)
+    except Exception as e:
+        dest.unlink(missing_ok=True)
+        return jsonify({"error": f"probe failed: {e}"}), 400
+    return jsonify({"filename": name, "info": info, "linked": linked})
+
+
+# ---------- Windows shell actions ----------
+@app.post("/api/output/<path:filename>/reveal")
+def api_output_reveal(filename):
+    """Show a finished clip in Explorer."""
+    path = safe_inside(OUTPUT_DIR, filename)
+    if not path or not path.is_file():
+        return jsonify({"error": "not found"}), 404
+    if os.name != "nt":
+        return jsonify({"error": "only available on Windows"}), 501
+    # Explorer parses its own command line, so this cannot be an argument list.
+    # A Windows filename cannot contain a quote, and the path is ours.
+    subprocess.Popen(f'explorer.exe /select,"{path}"')
+    return jsonify({"ok": True})
+
+
+@app.post("/api/output/<path:filename>/copy")
+def api_output_copy(filename):
+    """Put the file itself on the clipboard: Ctrl+V in Discord attaches it."""
+    path = safe_inside(OUTPUT_DIR, filename)
+    if not path or not path.is_file():
+        return jsonify({"error": "not found"}), 404
+    if os.name != "nt":
+        return jsonify({"error": "only available on Windows"}), 501
+    try:
+        # the path travels in the environment, so nothing in it can be run
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                        "Set-Clipboard -LiteralPath $env:CLIP_FILE"],
+                       env={**os.environ, "CLIP_FILE": str(path)}, check=True,
+                       capture_output=True, timeout=15,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError) as e:
+        log.warning("clipboard copy failed: %s", e)
+        return jsonify({"error": "Windows refused the clipboard copy"}), 500
+    return jsonify({"ok": True})
 
 
 @app.get("/api/job/<job_id>/thumbnail")
@@ -3031,12 +3525,25 @@ def api_output_thumb(filename):
     return resp
 
 
+def _capabilities() -> dict:
+    return {"status": ENCODER_PROBE_STATE["status"],
+            "encoders": dict(AVAILABLE_ENCODERS),
+            "gpus": [dict(g) for g in GPUS],
+            "features": {k: dict(v) for k, v in HW_FEATURES.items()}}
+
+
 @app.get("/api/capabilities")
 def api_capabilities():
-    """Encoders this ffmpeg build supports - the UI grays out the rest.
-    `status` is `pending` until the background probe finishes (see O2)."""
-    return jsonify({"status": ENCODER_PROBE_STATE["status"],
-                    "encoders": dict(AVAILABLE_ENCODERS)})
+    """Graphics cards, usable encoders and what each one supports. `status` is
+    `pending` until the background probe finishes (see O2)."""
+    return jsonify(_capabilities())
+
+
+@app.post("/api/capabilities/retest")
+def api_capabilities_retest():
+    """Repeat the encoder tests, ignoring the cache."""
+    ensure_encoders_probed(force=True)
+    return jsonify(_capabilities())
 
 
 # ---------- discord ----------
@@ -3389,9 +3896,9 @@ def _candidate_ffmpeg_dirs() -> list[Path]:
     cfg_path = str(load_config().get("ffmpegPath", "") or "")
     if cfg_path:
         p = Path(cfg_path)
-        add(p if p.is_absolute() else BASE_DIR / p)
-    add(BASE_DIR / "ffmpeg" / "bin")
-    add(BASE_DIR / "ffmpeg")
+        add(p if p.is_absolute() else PROGRAM_DIR / p)
+    add(PROGRAM_DIR / "ffmpeg" / "bin")
+    add(PROGRAM_DIR / "ffmpeg")
     local = os.environ.get("LOCALAPPDATA")
     if local:
         packages = Path(local) / "Microsoft" / "WinGet" / "Packages"
@@ -3471,6 +3978,23 @@ def api_version():
                     "checked": UPDATE_STATE.get("checked")})
 
 
+def _stored_at(p: Path) -> float:
+    """When a file entered the app. A recording imported from the library is a
+    hard link that keeps its original (old) mtime, so uploads are dated by the
+    millisecond timestamp their name starts with."""
+    m = re.match(r"(\d{13})_", p.name)
+    return int(m[1]) / 1000 if m else p.stat().st_mtime
+
+
+def _prune_stale_work_dirs() -> None:
+    """Remove encode folders left behind by a crash. A day of slack keeps clear
+    of another running copy of the app."""
+    for p in OUTPUT_DIR.glob(".clip_*"):
+        with contextlib.suppress(OSError):
+            if p.is_dir() and p.stat().st_mtime < time.time() - 86400:
+                shutil.rmtree(p, ignore_errors=True)
+
+
 def _prune_dir(d: Path, cutoff: float, removed: list[int]) -> None:
     try:
         entries = list(d.iterdir())
@@ -3478,7 +4002,8 @@ def _prune_dir(d: Path, cutoff: float, removed: list[int]) -> None:
         return
     for p in entries:
         try:
-            if p.is_file() and p.stat().st_mtime < cutoff:
+            if p.is_file() and (_stored_at(p) if d == UPLOAD_DIR
+                                else p.stat().st_mtime) < cutoff:
                 p.unlink()
                 removed[0] += 1
         except OSError:
@@ -3490,6 +4015,7 @@ def cleanup_old_files() -> None:
     the shorter `retainUploadsDays` (default 2, 0 = keep until manual cleanup)
     because a retained source is only useful for a quick re-edit."""
     cfg = load_config()
+    _prune_stale_work_dirs()
     removed = [0]
     out_days = int(cfg.get("cleanupDays", 14) or 0)
     if out_days > 0:

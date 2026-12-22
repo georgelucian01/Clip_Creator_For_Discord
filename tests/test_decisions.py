@@ -536,9 +536,16 @@ def test_verify_encoder_cpu_unchanged():
 
 
 def test_verify_encoder_falls_back_when_unavailable(monkeypatch):
-    monkeypatch.setitem(a.AVAILABLE_ENCODERS, "av1_amf", False)
+    monkeypatch.setattr(a, "AVAILABLE_ENCODERS", {"av1_amf": False, "libsvtav1": True})
     enc, note = a.verify_encoder("av1_amf")
     assert enc == "libsvtav1" and note
+
+
+def test_verify_encoder_prefers_another_gpu_over_the_cpu(monkeypatch):
+    # hardware=nvidia saved in the config, then the card was swapped for a Radeon
+    monkeypatch.setattr(a, "AVAILABLE_ENCODERS", {"av1_nvenc": False, "av1_amf": True})
+    enc, note = a.verify_encoder("av1_nvenc")
+    assert enc == "av1_amf" and note
 
 
 @pytest.mark.parametrize("segments,steps", [([(0, 60)], 1), ([(5, 20)], 2)])
